@@ -1,0 +1,320 @@
+"""One input owner; independent sessions and recoverable focus suspension."""
+import threading
+import time
+from PIL import Image
+
+from portable_controller import Controller, ACTIVE_INTERVAL, IDLE_INTERVAL, data_directory, detector_for
+from browser_registry import SUPPORTED_BROWSERS
+
+
+class MultiController(Controller):
+    UNKNOWN_OBSERVATIONS = 12
+
+    def __init__(self, *, io=None, detector_factory=None):
+        super().__init__(io=io)
+        self.detector_factory = detector_factory or detector_for
+        self.sessions = {}
+        self.current = None
+        self.handoff_ready = False
+        self.unknown_observations = {}
+        self.resume_requested = threading.Event()
+        self.pause_reason = "已暫停；按開始或 F8 恢復"
+        self.focus_suspended = False
+        self.switching = None
+        self.retry_after = {}
+        self.switch_notes = {}
+        self.recovery = {}
+        self.blind_progress = {}
+        self.tick_now = 0.0
+        self.completion_handed_off = set()
+
+    def _child_event(self, window, event):
+        if event.get('state') == 'blind_box' and event.get('event') == 'target_change_observed':
+            self.blind_progress[window.hwnd] = self.tick_now
+        self.record({**event, 'browser': window.browser, 'hwnd': window.hwnd})
+
+    def resume(self):
+        # UI thread requests; only worker thread changes scheduler state.
+        self.resume_requested.set()
+
+    def pause_all(self, reason):
+        if not self.pause_event.is_set():
+            self.record({"event": "all_paused", "reason": reason})
+        self.pause_reason = reason
+        self.pause_event.set()
+        self.switching = None
+        for child in self.sessions.values():
+            child.auto_observation = None
+            child.break_confirmation()
+            child.rect_streak = child.scene_streak = 0
+        self.status("paused", reason)
+
+    def suspend_focus(self):
+        if not self.focus_suspended:
+            self.record({'event': 'focus_suspended'})
+            for child in self.sessions.values():
+                child.auto_observation = None
+                child.break_confirmation()
+                child.rect_streak = child.scene_streak = 0
+        self.focus_suspended = True
+        self.switching = None
+        self.handoff_ready = False
+        self.status('waiting_focus', '已離開遊戲；切回遊戲後自動重新辨識')
+
+    def cancelled(self):
+        if self.io.key_down(0x1B):
+            self.stop_event.set()
+        f8 = self.io.key_down(0x77)
+        if f8 and not self.last_f8:
+            if self.pause_event.is_set():
+                self.resume_requested.set()
+            else:
+                self.pause_all("已暫停；按開始或 F8 恢復")
+        self.last_f8 = f8
+        if self.stop_event.is_set() or self.pause_event.is_set():
+            return True
+        if self.switching is not None:
+            foreground = self.io.foreground()
+            if foreground == 0:
+                # Windows can report no foreground while activation settles.
+                # tick owns the existing deadline; never permit input here.
+                return True
+            if (foreground not in {self.switching['origin'], self.switching['target']}
+                    or (foreground in self.sessions and self.io.game_window() is None)):
+                self.suspend_focus()
+                return True
+            return False
+        if self.current is not None:
+            foreground = self.io.game_window()
+            if foreground is None or foreground.hwnd not in self.sessions:
+                self.suspend_focus()
+                return True
+        return False
+
+    def _refresh(self, windows):
+        active = {window.hwnd: window for window in windows}
+        for hwnd in list(self.sessions):
+            previous = self.sessions[hwnd].window
+            fresh = active.get(hwnd)
+            exists = getattr(self.io, 'session_exists', None)
+            missing = fresh is None and not (exists and previous and exists(previous))
+            if missing or (fresh is not None and previous is not None and
+                    (previous.browser != fresh.browser or
+                     getattr(previous, 'pid', None) != getattr(fresh, 'pid', None))):
+                self.record({'event': 'session_removed', 'hwnd': hwnd})
+                del self.sessions[hwnd]
+                for values in (self.recovery, self.retry_after, self.switch_notes,
+                               self.blind_progress, self.unknown_observations):
+                    values.pop(hwnd, None)
+                if self.current == hwnd:
+                    self.current = None
+                    self.handoff_ready = False
+        for window in windows:
+            if window.hwnd in self.sessions:
+                continue
+            child = Controller(io=self.io, detector=self.detector_factory(data_directory() / window.browser))
+            child.selected_hwnd = window.hwnd
+            child.stop_event = self.stop_event
+            child.pause_event = self.pause_event
+            # Global hotkeys and focus checks also run during held mouse input.
+            child.cancelled = self.cancelled
+            child.record = lambda event, w=window: self._child_event(w, event)
+            self.sessions[window.hwnd] = child
+            self.recovery[window.hwnd] = {"unknown": 0, "refreshes": 0, "last": -999.0}
+
+    def _can_handoff(self, window, child):
+        # Decisions follow a fresh detection, never the scene from before a switch.
+        unknown = child.scene in {None, 'wait', 'unrecognized', 'waiting_chrome'}
+        unknown = unknown or child.snapshot()['state'] in {'unrecognized', 'window_size'}
+        count = self.unknown_observations.get(window.hwnd, 0) + 1 if unknown else 0
+        self.unknown_observations[window.hwnd] = count
+        if count >= self.UNKNOWN_OBSERVATIONS:
+            bounds = getattr(child.detector, 'last_bounds', None)
+            screenshot = None
+            frame = getattr(child, 'last_frame', None)
+            if frame is not None:
+                try:
+                    directory = data_directory() / 'unknown'
+                    directory.mkdir(parents=True, exist_ok=True)
+                    # Keep one latest diagnostic per managed browser, bounded
+                    # across long unattended runs. Never capture another app.
+                    path = directory / f'{window.browser}.png'
+                    Image.fromarray(frame).save(path)
+                    screenshot = str(path)
+                except (OSError, ValueError) as error:
+                    self.record({'event': 'unknown_screenshot_error', 'hwnd': window.hwnd,
+                                 'message': str(error)})
+            self.record({'event': 'unknown_handoff', 'browser': window.browser,
+                         'screenshot': screenshot,
+                         'hwnd': window.hwnd, 'dpi': window.dpi, 'rect': window.rect,
+                         'title': window.title, 'previous_state': child.previous_scene,
+                         'detector_reason': child.last_detection_reason,
+                         'scene': child.scene, 'pending_state': (child.pending or {}).get('state'),
+                         'last_action': (child.pending or {}).get('action', child.last_action),
+                         'game_bounds': None if bounds is None else (bounds.left, bounds.right)})
+            child.break_confirmation()
+            self.unknown_observations[window.hwnd] = 0
+            return True
+        return (child.pending is None and child.scene_streak >= 2
+                and child.scene in {'main_auto', 'blind_box_complete'})
+
+    def _recover_blank_game(self, window, child, now):
+        state = self.recovery[window.hwnd]
+        bounds = getattr(child.detector, 'last_bounds', None)
+        if child.scene != 'wait' or bounds is None or bounds.width != 0:
+            state["unknown"] = 0
+            state.pop('since', None)
+            return False
+        state.setdefault('since', now)
+        state["unknown"] += 1
+        # Only fresh detections reach here. Reacquiring a browser does not
+        # erase missing-game evidence, and pending input cannot hide it.
+        if (state["unknown"] < 3 or now - state['since'] < 8.0
+                or now - state["last"] < 30.0):
+            return False
+        if (self.cancelled() or self.io.foreground() != window.hwnd
+                or self.io.game_window() != window):
+            return False
+        if self.io.refresh(window, self.cancelled):
+            state["last"] = now
+            state["refreshes"] += 1
+            state["unknown"] = 0
+            state.pop('since', None)
+            child.pending = None
+            child.detector.prank_clicked_areas.clear()
+            child.fresh_rings = ()
+            child.prank_active = child.prank_interrupted = False
+            child.rect_streak = child.scene_streak = 0
+            self.record({"event":"game_refresh_requested", "browser":window.browser,
+                         "hwnd":window.hwnd, "attempt":state["refreshes"]})
+            self.switch_notes[window.hwnd] = "遊戲畫面消失，已重新整理；等待主畫面"
+            return True
+        return False
+
+    def tick(self, now=None):
+        now = time.perf_counter() if now is None else now
+        self.tick_now = now
+        windows = self.io.game_windows()
+        self._refresh(windows)
+        self.cancelled()
+        if self.stop_event.is_set():
+            return IDLE_INTERVAL
+        explicit_resume = self.resume_requested.is_set()
+        if explicit_resume:
+            self.resume_requested.clear()
+            self.pause_event.clear()
+            self.current = None
+            self.switching = None
+            for child in self.sessions.values():
+                child.break_confirmation()
+                child.rect_streak = child.scene_streak = 0
+        if self.pause_event.is_set():
+            self.status("paused", self.pause_reason)
+            return IDLE_INTERVAL
+
+        for browser in SUPPORTED_BROWSERS:
+            if sum(w.browser == browser for w in windows) > 1:
+                self.pause_all("同一瀏覽器找到多個小新視窗，請各保留一個，再按開始")
+                return IDLE_INTERVAL
+        active = {w.hwnd: w for w in windows}
+        foreground = self.io.foreground()
+        if self.switching is not None:
+            switch = self.switching
+            target = switch['target']
+            if foreground == target and target in active:
+                self.switching = None
+                self.current = target
+                self.handoff_ready = False
+                self.switch_notes.pop(target, None)
+                self.sessions[target].break_confirmation()
+                self.sessions[target].rect_streak = self.sessions[target].scene_streak = 0
+                self.record({'event':'switch_confirmed', 'target':target, 'before':switch['origin'], 'after':foreground})
+                return ACTIVE_INTERVAL
+            if now < switch['deadline'] and target in active:
+                self.status('stabilizing', '正在確認瀏覽器切換，最多等待 1 秒')
+                return ACTIVE_INTERVAL
+            self.switching = None
+            self.retry_after[target] = now + 5.0
+            self.switch_notes[target] = '切換未成功，稍後重試'
+            self.record({'event':'switch_timeout', 'target':target, 'before':switch['origin'], 'after':foreground})
+            if foreground not in active:
+                self.suspend_focus()
+                return IDLE_INTERVAL
+            self.current = foreground
+            self.handoff_ready = False
+        if not windows:
+            self.status("waiting_chrome", "請開啟 Chrome／Brave／Firefox／Edge 的小新遊戲視窗；各保留一個且不要最小化")
+            return IDLE_INTERVAL
+        if foreground not in active and not explicit_resume:
+            self.suspend_focus()
+            return IDLE_INTERVAL
+        if self.focus_suspended:
+            self.focus_suspended = False
+            self.current = None
+            self.record({'event': 'focus_returned', 'hwnd': foreground})
+        if self.current not in active or foreground != self.current:
+            self.current = foreground if foreground in active else windows[0].hwnd
+            self.handoff_ready = False
+            self.sessions[self.current].break_confirmation()
+            self.sessions[self.current].rect_streak = self.sessions[self.current].scene_streak = 0
+        target = self.current
+        if len(windows) > 1 and self.handoff_ready:
+            order = list(SUPPORTED_BROWSERS)
+            ids = sorted(active, key=lambda hwnd: (order.index(active[hwnd].browser), hwnd))
+            offset = ids.index(self.current)
+            for step in range(1, len(ids)):
+                candidate = ids[(offset + step) % len(ids)]
+                if now >= self.retry_after.get(candidate, 0):
+                    target = candidate
+                    break
+        if foreground != target:
+            if self.stop_event.is_set() or self.pause_event.is_set():
+                return IDLE_INTERVAL
+            self.io.activate(active[target], foreground)
+            self.record({'event':'switch_requested', 'target':target, 'before':foreground,
+                         'native':getattr(self.io,'last_activation',None)})
+            self.switching = dict(target=target, origin=foreground, deadline=now+1.0)
+            # Confirmation happens on fresh subsequent ticks; no game input
+            # is sent while the OS may still be processing the focus request.
+            return ACTIVE_INTERVAL
+        self.current = target
+        child = self.sessions[target]
+        child.last_f8 = self.last_f8
+        previous_scene = child.scene
+        previous_frame = child.last_frame
+        fresh_detection = False
+        try:
+            interval = child.tick(now)
+            fresh_detection = child.last_frame is not None and child.last_frame is not previous_frame
+            if child.scene_streak >= 2 and child.scene in {
+                'blind_box', 'prank_building', 'main_auto', 'main_go', 'reward_claim', 'jail_dice',
+                'brown_dice', 'purple_collection'
+            }:
+                self.completion_handed_off.discard(target)
+            if child.scene == 'blind_box' and previous_scene != 'blind_box':
+                self.blind_progress[target] = now
+        except Exception as error:
+            child.break_confirmation()
+            child.status("unrecognized", f"此視窗暫時無法處理：{error}")
+            self.record({"event": "window_error", "hwnd": target, "message": str(error)})
+            interval = IDLE_INTERVAL
+        self.handoff_ready = self._can_handoff(active[target], child)
+        if fresh_detection and self._recover_blank_game(active[target], child, now):
+            return ACTIVE_INTERVAL
+        if self.pause_event.is_set():
+            self.status("paused", self.pause_reason)
+        else:
+            summary = []
+            browser_status = {}
+            for window in windows:
+                snap = self.sessions[window.hwnd].snapshot()
+                browser_status[window.browser] = {'state': snap['state'], 'clicks': snap['clicks']}
+                label = SUPPORTED_BROWSERS[window.browser]['display_name']
+                detail = self.switch_notes.get(window.hwnd, snap['detail'])
+                summary.append(f"{label}：{detail}（{snap['clicks']} 次）")
+            snap = child.snapshot()
+            self.status(snap['state'], "\n".join(summary),
+                        browsers=browser_status,
+                        clicks=sum(c.snapshot()['clicks'] for c in self.sessions.values()),
+                        capture_ms=snap['capture_ms'], detect_ms=snap['detect_ms'], loop_ms=snap['loop_ms'])
+        return min(interval, 0.10)
