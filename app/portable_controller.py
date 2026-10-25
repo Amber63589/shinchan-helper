@@ -18,7 +18,7 @@ import numpy as np
 from PIL import Image
 
 from fast_detector import FastDetector
-from event_screens import EventDetector, EVENT_ACTIONS
+from event_screens import EventDetector, NinjaDetector, EVENT_ACTIONS
 from browser_registry import matches_browser
 from shinchan_auto import (
     BITMAPINFO, RECT, Bounds, Detection, GDI32, USER32,
@@ -37,6 +37,7 @@ ALLOWED = {
     "brown_dice": "brown_die", "purple_collection": "purple_collect",
     "reward_claim": "blue_claim", "profile_popup": "profile_close",
     "target_switch_popup": "target_switch_close",
+    "target_switch_open": "target_switch_open",
     "activity_next_page": "activity_next_page",
     "reward_card_popup": "reward_card", "safe_close_popup": "safe_close",
 }
@@ -287,8 +288,11 @@ def data_directory():
     return Path(base) / "ShinchanHelper"
 
 
-def detector_for(directory):
-    return EventDetector(SimpleNamespace(
+def detector_for(directory, mode='general'):
+    if mode not in {'general','ninja'}:
+        raise ValueError('Unknown operation mode')
+    detector_class = NinjaDetector if mode == 'ninja' else EventDetector
+    return detector_class(SimpleNamespace(
         mode="dry-run", idle_ms=500, active_ms=100, loop_budget_ms=100,
         safe_mode=True, log_dir=str(directory), candidate_dir=str(directory / "candidates"),
     ))
@@ -296,7 +300,10 @@ def detector_for(directory):
 
 def allowed_action(detection, action, bounds, shape):
     """Fail closed for unknown scenes, labels, coordinates, and mismatched ROIs."""
-    if bounds.width <= 0 or ALLOWED.get(detection.state) != action[3]:
+    target_action = (detection.state == "target_switch_popup"
+                     and action[3] in {"target_random_select", "target_random_refresh"}
+                     and any(name == action[3] for name, *_ in detection.rois))
+    if bounds.width <= 0 or (ALLOWED.get(detection.state) != action[3] and not target_action):
         return False
     kind, x, y, _ = action
     if kind != ("hold" if detection.state == "main_go" else "click"):
@@ -332,12 +339,29 @@ def allowed_action(detection, action, bounds, shape):
     if detection.state == "event_popup":
         return (bounds.left + bounds.width*.70 < x < bounds.right - bounds.width*.025
                 and h*.22 < y < h*.48 and action in detection.actions)
+    if detection.state == "target_switch_open":
+        return (bounds.left + bounds.width*.20 < x < bounds.right - bounds.width*.20
+                and h*.90 < y < h*.98 and action in detection.actions)
+    if detection.state == "target_switch_popup":
+        if action[3] == "target_random_refresh":
+            return (bounds.left + bounds.width*.81 < x < bounds.left + bounds.width*.94
+                    and h*.375 < y < h*.46
+                    and any(name == "target_random_refresh" and x1 <= x <= x2 and y1 <= y <= y2
+                            for name, x1, y1, x2, y2 in detection.rois))
+        if action[3] == "target_random_select":
+            return (bounds.left + bounds.width*.20 < x < bounds.left + bounds.width*.78
+                    and h*.365 < y < h*.465 and action in detection.actions)
+        return action[3] == "target_switch_close"
     if detection.state == "reward_claim":
         if (detection.meta or {}).get("reward_layout") == "single":
             return (bounds.left + bounds.width * .40 <= x <= bounds.left + bounds.width * .60
                     and y >= h * .84 and action in detection.actions)
         return x >= bounds.left + bounds.width * 0.50 and y >= h * 0.84
     if detection.state == "reward_card_popup":
+        if any(name == 'get_dismiss_side' for name, *_ in detection.rois):
+            return (action in detection.actions
+                    and bounds.left+bounds.width*.83 < x < bounds.left+bounds.width*.89
+                    and h*.70 < y < h*.79)
         return (bounds.left + bounds.width*.25 < x < bounds.left + bounds.width*.75
                 and h*.25 < y < h*.82 and action in detection.actions)
     if detection.state == "safe_close_popup":
@@ -400,6 +424,11 @@ class Controller:
         self.scene = None
         self.scene_streak = 0
         self.pending = None
+        self.target_switch_phase = None
+        self.target_switch_phase_at = 0.0
+        self.target_switch_close_attempts = 0
+        self.target_switch_completed = False
+        self.target_switch_repeat_after = 0.0
         self.completed_rounds = 0
         self.last_f8 = False
         self.logger = None
@@ -411,6 +440,8 @@ class Controller:
         self.prank_active = False
         self.prank_interrupted = False
         self.auto_observation = None
+        from ninja_flow import NinjaFlow
+        self.ninja = NinjaFlow(lambda event: self.record(event)) if isinstance(detector, NinjaDetector) else None
 
     def auto_stalled(self, now, detection, frame, bounds, window):
         """User-approved periodic AUTO restart, not pawn-motion detection.
@@ -469,6 +500,12 @@ class Controller:
                      'reason':detection.reason})
 
     def break_confirmation(self):
+        if self.target_switch_phase:
+            self.record({"event": "target_switch_sequence_revalidated", "reason": "focus_or_pause"})
+            self.target_switch_phase_at = time.perf_counter()
+            self.scene_streak = 0
+        if self.ninja is not None:
+            self.ninja.suspend()
         if self.pending:
             self.pending["candidate"] = None
             self.pending["retry_patch"] = None
@@ -478,11 +515,16 @@ class Controller:
         pending = self.pending
         retry_states = {"blind_box", "prank_building", "brown_dice", "purple_collection",
                         "profile_popup", "target_switch_popup", "event_popup",
-                        "activity_next_page", "reward_claim", "main_go", "jail_dice", "safe_close_popup"}
+                        "target_switch_open", "activity_next_page", "reward_claim", "reward_card_popup",
+                        "main_go", "jail_dice", "safe_close_popup"}
         retry_states.update(set(EVENT_ACTIONS)-{'known_flight_start'})
         if not pending or pending["state"] not in retry_states:
             return False
         state = pending["state"]
+        if (state == 'reward_card_popup' and
+                (detection is None or not any(name == 'get_dismiss_side'
+                 for name, *_ in detection.rois))):
+            return False # Only the verified blank-side GET prompts may retry.
         is_blind = state == "blind_box"
         is_prank = state == "prank_building"
         is_special = state in {"brown_dice", "purple_collection"}
@@ -490,6 +532,7 @@ class Controller:
             "blind_box": "盲盒", "prank_building": "搗蛋黃圈",
             "brown_dice": "褐色骰子", "purple_collection": "紫色收集按鈕",
             "profile_popup": "人物資訊關閉", "target_switch_popup": "目標清單關閉",
+            "target_switch_open": "切換目標",
             "event_popup": "活動關閉", "activity_next_page": "下一頁",
             "reward_claim": "領取", "main_go": "GO", "jail_dice": "監獄骰子",
             "safe_close_popup": "表情視窗關閉",
@@ -497,8 +540,15 @@ class Controller:
         name = names.get(state, '已確認活動按鈕')
         interval = (BLIND_RETRY_INTERVAL if is_blind else
                     PRANK_RETRY_INTERVAL if is_prank else 3.0 if is_special else 15.0)
+        if state == "target_switch_open":
+            interval = 5.0
         elapsed = now - pending["at"]
         attempts = pending.get("attempts", 1)
+        # A dismiss can be ignored during its entrance animation. Revalidate
+        # the same safe target and back off instead of rapid clicks or giving
+        # up forever on a still-visible approved popup.
+        if state in {'reward_card_popup','known_wheel_start'}:
+            interval = 15.0 if attempts == 1 else 30.0 if attempts == 2 else 60.0
         retry_action = None
         if detection is not None and detection.state == state and bounds is not None and frame is not None:
             meta = detection.meta or {}
@@ -555,7 +605,9 @@ class Controller:
                                at=now, attempts=attempts + 1, candidate=None, candidate_at=now,
                                retry_patch=None, retry_action=None, wait_reported=False)
                 event = ("blind_box_retry" if is_blind else
-                         "prank_retry" if is_prank else "special_control_retry")
+                         "prank_retry" if is_prank else
+                         "target_switch_open_retry" if state == "target_switch_open" else
+                         "special_control_retry")
                 self.record({"event": event, "state": state, "attempt": attempts + 1,
                              "x": int(retry_action[1]), "y": int(retry_action[2]), "clicks": clicks})
                 self.status("waiting_change",
@@ -575,6 +627,13 @@ class Controller:
                 pending["wait_reported"] = True
             return True
         return False
+
+    def complete_target_switch(self, now):
+        self.target_switch_completed = True
+        # The self-cloud screen may remain visible between target cycles. Keep
+        # a cooldown to avoid a tight loop, then let the normal detector and
+        # its stable-scene/action guards confirm a fresh cycle.
+        self.target_switch_repeat_after = now + 15.0
 
     def relocate_pending(self, now, window, detection, bounds, frame, measurements):
         """Reacquire from fresh geometry after layout changes, never old pixels."""
@@ -619,7 +678,7 @@ class Controller:
                             "brown_dice", "purple_collection"},
                 "reward_claim": {"main_auto", "main_go", "blind_box", "prank_building", "jail_dice",
                                  "brown_dice", "purple_collection"},
-                "jail_dice": {"main_auto", "blind_box", "prank_building", "reward_claim",
+                "jail_dice": {"main_auto", "main_go", "blind_box", "prank_building", "reward_claim",
                               "brown_dice", "purple_collection"},
                 "brown_dice": {"main_auto", "main_go", "blind_box", "prank_building",
                                "jail_dice", "reward_claim", "purple_collection"},
@@ -680,6 +739,32 @@ class Controller:
                          "reason": "old_target_not_present_in_new_layout"})
         return True
 
+    def ninja_tick(self, now, detection, bounds, frame, window, measurements):
+        """Exclusive ninja route; never enters board confirmation/recovery."""
+        self.scene_streak = self.scene_streak + 1 if self.scene == detection.state else 1
+        self.previous_scene, self.scene = self.scene, detection.state
+        action = detection.actions[0] if detection.actions else None
+        if bounds.width <= 0 or (action is not None and
+                not allowed_action(detection, action, bounds, frame.shape)):
+            action = None
+        plan = self.ninja.observe(detection.state, action, now)
+        if self.ninja.state != 'NINJA_WAIT_START':
+            self.pending = None
+        self.status('ninja_running' if self.ninja.state == 'NINJA_PLAYING' else 'waiting_change',
+                    self.ninja.state, **measurements)
+        if plan is None or self.dry_run or self.cancelled() or not self.ninja.valid(plan):
+            return IDLE_INTERVAL
+        result = self.io.emit(window, plan[2], self.cancelled)
+        if result.sent and self.ninja.sent(plan, now):
+            self.last_action = plan[2]
+            clicks = self.snapshot()['clicks'] + 1
+            if self.ninja.state == 'NINJA_WAIT_START':
+                self.pending = dict(state='known_wheel_start', action=plan[2], at=now,
+                                    attempts=self.ninja.retries + 1, token=self.ninja.token,
+                                    candidate=None, retry_patch=None)
+            self.status('waiting_change', self.ninja.state, clicks=clicks, **measurements)
+        return ACTIVE_INTERVAL
+
     def tick(self, now=None):
         now = time.perf_counter() if now is None else now
         if self.io.key_down(0x1B):
@@ -730,6 +815,28 @@ class Controller:
             self.status("waiting_chrome", "視窗已切換，等待回到遊戲")
             return IDLE_INTERVAL
         detection = self.detector.commander_detect(frame)
+        bounds = self.detector.last_bounds
+        self_cloud_match = getattr(self.detector, "_is_self_cloud_board", None)
+        self_cloud_board = bool(self_cloud_match and self_cloud_match(frame, bounds))
+        if (self_cloud_board and self.target_switch_completed
+                and now >= self.target_switch_repeat_after):
+            self.target_switch_completed = False
+            self.target_switch_repeat_after = 0.0
+            if self.target_switch_phase == "done":
+                self.target_switch_phase = None
+            self.record({"event": "target_switch_rearmed", "reason": "self_cloud_repeat_interval"})
+        if not self_cloud_board and self.target_switch_completed:
+            # Completion applies only to this visible self-cloud board
+            # occurrence. Re-arm as soon as the board itself has left view,
+            # even if another detector branch labels the new screen as a
+            # target-list popup.
+            self.target_switch_completed = False
+            self.target_switch_repeat_after = 0.0
+            if self.target_switch_phase == "done":
+                self.target_switch_phase = None
+            self.record({"event": "target_switch_rearmed", "reason": "self_cloud_board_left"})
+        if self.target_switch_completed and self_cloud_board:
+            detection = self.detector.commander_detect(frame, skip_target_switch=True)
         self.last_frame = frame
         previous_rings = self.fresh_rings
         self.fresh_rings = (tuple((detection.meta or {}).get('rings', ()))
@@ -742,6 +849,8 @@ class Controller:
         measurements = dict(capture_ms=round((captured - started) * 1000, 1),
                             detect_ms=round((detected - captured) * 1000, 1),
                             loop_ms=round((detected - started) * 1000, 1))
+        if self.ninja is not None:
+            return self.ninja_tick(now, detection, bounds, frame, window, measurements)
         # A sent stop is not proof that AUTO stopped. If it remains visible,
         # abandon the confirmation lock and require a NEW full observation
         # period before another stop attempt (also after a layout change).
@@ -778,6 +887,137 @@ class Controller:
                 return IDLE_INTERVAL
             self.status("unrecognized", "尚未找到可信的遊戲範圍；請檢查 100% 縮放及完整畫面", **measurements)
             return IDLE_INTERVAL
+        # The self-cloud flow is an ordered sequence. Every retry requires a
+        # fresh stable target-list frame; never reuse the previous coordinates.
+        if self.target_switch_phase == "random_wait":
+            refresh_point = (detection.meta or {}).get("random_refresh")
+            if detection.state != "target_switch_popup":
+                self.record({"event": "target_random_selection_advanced", "state": detection.state})
+                self.target_switch_phase = "done"
+                self.complete_target_switch(now)
+                self.pending = None
+                return IDLE_INTERVAL
+            elif refresh_point is None:
+                self.status("waiting_change", "等待重新辨識隨機選擇與刷新按鈕", **measurements)
+                return IDLE_INTERVAL
+            else:
+                attempts = getattr(self, "target_random_attempts", 1)
+                retry_delay = 1.5 if attempts == 1 else 3.0
+                if attempts >= 3:
+                    self.target_switch_phase = "refresh_ready"
+                    self.target_switch_phase_at = now
+                elif (self.scene_streak < 3 or now - self.target_switch_phase_at < retry_delay):
+                    self.status("confirming", "尚未離開目標名單；重新確認隨機選擇", **measurements)
+                    return ACTIVE_INTERVAL
+                else:
+                    retry_action = detection.actions[0] if detection.actions else None
+                    if (retry_action is None or retry_action[3] != "target_random_select"
+                            or not allowed_action(detection, retry_action, bounds, frame.shape)):
+                        self.status("waiting_change", "隨機選擇按鈕未通過重新辨識，暫不點擊", **measurements)
+                        return IDLE_INTERVAL
+                    result = self.io.emit(window, retry_action, self.cancelled)
+                    if result.sent:
+                        self.target_random_attempts = attempts + 1
+                        self.target_switch_phase_at = now
+                        self.pending = None
+                        self.record({"event": "target_random_select_retry", "attempt": attempts + 1,
+                                     "x": retry_action[1], "y": retry_action[2]})
+                        self.status("waiting_change", f"重新點擊隨機選擇（第 {attempts + 1} 次）", **measurements)
+                    return ACTIVE_INTERVAL
+        if self.target_switch_phase == "refresh_ready":
+            refresh_point = (detection.meta or {}).get("random_refresh")
+            if detection.state != "target_switch_popup" or refresh_point is None:
+                self.record({"event": "target_switch_sequence_cancelled", "reason": "list_changed_before_refresh"})
+                self.target_switch_phase = "done"
+                self.complete_target_switch(now)
+                self.pending = None
+                return IDLE_INTERVAL
+            elif self.scene_streak < 3 or now - self.target_switch_phase_at < .30:
+                self.status("waiting_change", "隨機目標已選取，重新確認刷新按鈕", **measurements)
+                return ACTIVE_INTERVAL
+            else:
+                refresh_action = ("click", *refresh_point, "target_random_refresh")
+                if not allowed_action(detection, refresh_action, bounds, frame.shape):
+                    self.record({"event": "target_switch_sequence_cancelled", "reason": "refresh_not_validated"})
+                    self.target_switch_phase = "done"
+                    self.complete_target_switch(now)
+                    self.pending = None
+                elif self.dry_run:
+                    self.status("dry_run", f"預覽模式：找到隨機刷新按鈕（位置 {refresh_point[0]}, {refresh_point[1]}）", **measurements)
+                    return ACTIVE_INTERVAL
+                else:
+                    result = self.io.emit(window, refresh_action, self.cancelled)
+                    if result.sent:
+                        self.target_switch_phase = "close_ready"
+                        self.target_switch_phase_at = now
+                        self.target_switch_close_attempts = 0
+                        self.pending = None
+                        self.record({"event": "target_random_refresh_clicked", "x": refresh_point[0],
+                                     "y": refresh_point[1], "reason": "fresh_self_cloud_target_list"})
+                        self.status("waiting_change", "已重新整理隨機目標，準備關閉名單", **measurements)
+                    return ACTIVE_INTERVAL
+        if self.target_switch_phase == "close_ready":
+            close_point = (detection.meta or {}).get("target_close")
+            if detection.state != "target_switch_popup":
+                self.record({"event": "target_switch_list_closed_after_refresh", "state": detection.state})
+                self.target_switch_phase = "done"
+                self.complete_target_switch(now)
+                return IDLE_INTERVAL
+            elif close_point is None:
+                self.status("waiting_change", "已重新整理；等待辨識名單底部關閉按鈕", **measurements)
+                return IDLE_INTERVAL
+            elif self.scene_streak < 3 or now - self.target_switch_phase_at < .30:
+                self.status("confirming", "重新確認名單底部叉叉", **measurements)
+                return ACTIVE_INTERVAL
+            else:
+                close_action = ("click", *close_point, "target_switch_close")
+                if not allowed_action(detection, close_action, bounds, frame.shape):
+                    self.record({"event": "target_switch_close_rejected", "reason": "close_not_validated"})
+                    self.status("waiting_change", "關閉按鈕未通過畫面驗證，停止點擊", **measurements)
+                    return IDLE_INTERVAL
+                elif self.dry_run:
+                    self.status("dry_run", "預覽模式：已完成隨機刷新，辨識到名單底部叉叉", **measurements)
+                    return ACTIVE_INTERVAL
+                else:
+                    result = self.io.emit(window, close_action, self.cancelled)
+                    if result.sent:
+                        self.target_switch_close_attempts = 1
+                        self.target_switch_phase = "wait_close"
+                        self.target_switch_phase_at = now
+                        self.record({"event": "target_switch_close_clicked", "attempt": 1,
+                                     "x": close_point[0], "y": close_point[1]})
+                        self.status("waiting_change", "已按名單底部叉叉，確認返回棋盤", **measurements)
+                    return ACTIVE_INTERVAL
+        if self.target_switch_phase == "wait_close":
+            if detection.state != "target_switch_popup" and self.scene_streak >= 2:
+                self.record({"event": "target_switch_sequence_complete", "state": detection.state})
+                self.target_switch_phase = "done"
+                self.complete_target_switch(now)
+                return IDLE_INTERVAL
+            else:
+                close_point = (detection.meta or {}).get("target_close")
+                if (detection.state == "target_switch_popup" and close_point is not None
+                        and self.scene_streak >= 3 and now - self.target_switch_phase_at >= 2.0
+                        and self.target_switch_close_attempts < 3):
+                    close_action = ("click", *close_point, "target_switch_close")
+                    if allowed_action(detection, close_action, bounds, frame.shape):
+                        result = self.io.emit(window, close_action, self.cancelled)
+                        if result.sent:
+                            self.target_switch_close_attempts += 1
+                            self.target_switch_phase_at = now
+                            self.record({"event": "target_switch_close_retry",
+                                         "attempt": self.target_switch_close_attempts,
+                                         "x": close_point[0], "y": close_point[1]})
+                self.status("waiting_change", "已完成隨機刷新；等待名單關閉後返回棋盤", **measurements)
+                return IDLE_INTERVAL
+        if self.target_switch_phase == "done":
+            if detection.state == "target_switch_popup":
+                self.status("waiting_change", "隨機目標流程已結束；等待名單關閉", **measurements)
+                return IDLE_INTERVAL
+            elif detection.state == "target_switch_open":
+                detection = replace(detection, actions=())
+            else:
+                self.target_switch_phase = None
         if detection.state == "blind_box_complete":
             if self.scene_streak == 1:
                 self.completed_rounds += 1
@@ -815,6 +1055,10 @@ class Controller:
             if self.pending['state'] == 'prank_building':
                 self.prank_interrupted = True
                 self.scene_event('prank_interrupted_by_popup',detection,dialog_action)
+            self.pending = None
+        if (self.pending and self.pending['state'] == 'known_wheel_start'
+                and detection.state == 'ninja_running' and self.scene_streak >= 3):
+            self.record({'event': 'target_change_observed', 'state': 'known_wheel_start'})
             self.pending = None
         if self.pending and now - self.pending['at'] >= 15:
             pending = self.pending
@@ -970,6 +1214,12 @@ class Controller:
         result = self.io.emit(window, action, self.cancelled)
         if result.sent:
             self.last_action = action
+            if detection.state == "target_switch_popup" and action[3] == "target_random_select":
+                self.target_switch_phase = "random_wait"
+                self.target_switch_phase_at = now
+                self.target_random_attempts = 1
+                self.record({"event": "target_random_selected", "x": action[1], "y": action[2],
+                             "reason": "first_random_row_only"})
             click_names={'reward_card_popup':'reward_card_clicked', 'reward_claim':'reward_claim_clicked',
                          'prank_building':'prank_target_clicked'}
             if detection.state in click_names:
@@ -1061,5 +1311,12 @@ def run_self_test():
     detection = detector.commander_detect(blank)
     checks["blank_frame_no_actions"] = not detection.actions and detection.state == "wait"
     checks["pillow_numpy_work"] = np.asarray(Image.fromarray(image)).shape == (100, 100, 3)
+    from event_screens import references, SCREENS
+    import hashlib
+    packaged_references = references()
+    checks["event_reference_keys"] = set(packaged_references) == set(SCREENS)
+    checks["event_reference_arrays"] = all(len(v) >= 2 and all(a.shape == (32, 64, 3) and a.dtype == np.int16 for a in v) for v in packaged_references.values())
+    checks["event_reference_integrity"] = hashlib.sha256((Path(__file__).parent / "assets/event-references.npz").read_bytes()).hexdigest() == '75a927fca2fff51cdec03582baf2b05605ed8973840f0504564647166dc69edc'
+
     return {"ok": all(checks.values()), "checks": checks, "desktop_access": False,
             "ai_calls": 0, "input_events": 0}

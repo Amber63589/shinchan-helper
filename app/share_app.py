@@ -17,9 +17,10 @@ from typing import Any
 from PIL import Image, ImageTk
 
 
-APP_TITLE = "小新本機小幫手 v0.1.50"
+APP_TITLE = "小新小幫手 v0.1.56"
 POLL_MS = 250
 STATE_LABELS = {
+    'ninja_running': '忍者遊戲進行中',
     "known_collection_close": "關閉動感卡收集計畫",
     "known_share_close": "關閉分享視窗",
     "known_facebook_dismiss": "點空白處關閉 Facebook 活動",
@@ -88,13 +89,17 @@ def _milliseconds(value: Any) -> str:
 class HelperApp:
     """All Tk access stays on the UI thread; the worker only posts messages."""
 
-    def __init__(self, root: tk.Tk, *, enable_logging: bool = True) -> None:
+    def __init__(self, root: tk.Tk, *, enable_logging: bool = True, mode: str = 'general') -> None:
+        if mode not in {'general', 'ninja'}:
+            raise ValueError('Unknown operation mode')
+        self.app_title = '忍者小幫手 v0.1.56' if mode == 'ninja' else APP_TITLE
         self.root = root
         self.controller: Any = None
         self.worker: threading.Thread | None = None
         self.messages: queue.Queue[tuple[str, Any]] = queue.Queue()
         self.stop_requested = threading.Event()
         self.run_active = False
+        self.selected_mode = mode
         self.closing = False
         self.last_error: str | None = None
         self.snapshot_error_reported = False
@@ -107,7 +112,7 @@ class HelperApp:
             self.log_dir = None
 
         from red_theme import build_ui
-        build_ui(self, APP_TITLE)
+        build_ui(self, self.app_title)
         self._set_controls()
         root.after(POLL_MS, self._poll)
 
@@ -125,6 +130,15 @@ class HelperApp:
             self.stop()
         else:
             self.start()
+
+    def open_log_folder(self) -> None:
+        if self.log_dir is None:
+            return
+        try:
+            os.startfile(str(self.log_dir))
+        except OSError as error:
+            self.logger.exception('Unable to open log directory')
+            messagebox.showerror(APP_TITLE, '無法開啟紀錄資料夾：' + _error_text(error))
 
     def start(self) -> None:
         if self.run_active and not self.closing and not self.stop_requested.is_set():
@@ -160,11 +174,11 @@ class HelperApp:
 
             # The share build is direct-auto; there is no preview switch to
             # leave the user wondering why a target was not clicked.
-            controller = MultiController()
+            controller = MultiController(mode='ninja') if self.selected_mode == 'ninja' else MultiController()
             self.messages.put(("ready", controller))
             if self.stop_requested.is_set():
                 controller.stop_event.set()
-            self.logger.info("Controller starting; direct_auto=True")
+            self.logger.info("Controller starting; direct_auto=True mode=%s", self.selected_mode)
             controller.run()
         except BaseException as error:
             self.logger.exception("Controller failed")
@@ -196,9 +210,9 @@ class HelperApp:
         self.state_text.set("正在關閉")
         self.detail_text.set("已送出停止要求，等待控制器結束後關閉視窗。")
 
-    def _render_snapshot(self) -> None:
+    def _render_snapshot(self) -> dict[str, Any]:
         if self.controller is None:
-            return
+            return {}
         try:
             snapshot = self.controller.snapshot()
             from red_theme import render_browsers
@@ -215,6 +229,7 @@ class HelperApp:
                 self.detail_text.set(str(snapshot.get("detail") or "正在確認遊戲畫面。"))
                 if state == "error":
                     self.last_error = self.detail_text.get()
+            return snapshot
         except Exception as error:
             if not self.snapshot_error_reported:
                 self.logger.exception("Unable to read controller status")
@@ -222,6 +237,7 @@ class HelperApp:
             self.last_error = "無法讀取控制器狀態；已要求停止。" + _error_text(error)
             self.stop_requested.set()
             self.controller.stop_event.set()
+            return {}
 
     def _poll(self) -> None:
         while True:
@@ -236,18 +252,17 @@ class HelperApp:
             elif kind == "error":
                 self.last_error = payload
 
-        self._render_snapshot()
+        final_snapshot = self._render_snapshot()
         if self.run_active and self.worker is not None and not self.worker.is_alive():
             self.run_active = False
             if not self.last_error:
-                final_snapshot = self.controller.snapshot() if self.controller is not None else {}
                 if final_snapshot.get("state") == "blind_box_complete":
                     self.state_text.set(STATE_LABELS["blind_box_complete"])
                     self.detail_text.set(str(final_snapshot.get("detail") or "已停止開盲盒。"))
                 else:
                     self.state_text.set("已停止")
                     if self.stop_requested.is_set():
-                        self.detail_text.set("控制器已結束。需要再次操作時，請重新按「開始」。")
+                        self.detail_text.set("")
                     elif self.controller is None:
                         self.detail_text.set("控制器已結束。")
             self.logger.info("Controller thread ended")
@@ -268,12 +283,12 @@ def _write_report(path: str, report: dict[str, Any]) -> None:
     target.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
-def _run_ui_smoke() -> dict[str, Any]:
+def _run_ui_smoke(mode: str = 'general') -> dict[str, Any]:
     root: tk.Tk | None = None
     report: dict[str, Any] = {"ok": False, "test": "ui-smoke"}
     try:
         root = tk.Tk()
-        app = HelperApp(root, enable_logging=False)
+        app = HelperApp(root, enable_logging=False, mode=mode)
         root.withdraw()
 
         def inspect_widgets() -> None:
@@ -281,7 +296,7 @@ def _run_ui_smoke() -> dict[str, Any]:
                 root.update_idletasks()
                 buttons = [str(app.start_button.cget("text")), str(app.stop_button.cget("text"))]
                 checks = {
-                    "title": root.title() == APP_TITLE,
+                    "title": root.title() == app.app_title,
                     "button_labels": buttons == ["開始", "停止"],
                     "start_enabled": not app.start_button.instate(["disabled"]),
                     "stop_disabled_before_start": app.stop_button.instate(["disabled"]),
@@ -321,7 +336,7 @@ def _run_ui_smoke() -> dict[str, Any]:
     return report
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, mode: str = 'general') -> int:
     _ensure_standard_streams()
     parser = argparse.ArgumentParser(description="小新本機小幫手：按開始後直接自動操作，直到停止或 ESC。")
     tests = parser.add_mutually_exclusive_group()
@@ -330,7 +345,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.self_test or args.ui_smoke:
         if args.ui_smoke:
-            report = _run_ui_smoke()
+            report = _run_ui_smoke(mode)
             report_path = args.ui_smoke
         else:
             report_path = args.self_test
@@ -352,7 +367,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if report.get("ok") is True else 1
     try:
         root = tk.Tk()
-        app = HelperApp(root)
+        app = HelperApp(root, mode=mode)
         root.mainloop()
         return 0
     except BaseException as error:

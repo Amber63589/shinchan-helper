@@ -3,16 +3,18 @@ import threading
 import time
 from PIL import Image
 
-from portable_controller import Controller, ACTIVE_INTERVAL, IDLE_INTERVAL, data_directory, detector_for
+from portable_controller import Controller, ACTIVE_INTERVAL, IDLE_INTERVAL, data_directory, detector_for, allowed_action
 from browser_registry import SUPPORTED_BROWSERS
 
 
 class MultiController(Controller):
     UNKNOWN_OBSERVATIONS = 12
 
-    def __init__(self, *, io=None, detector_factory=None):
+    def __init__(self, *, io=None, detector_factory=None, mode='general'):
         super().__init__(io=io)
-        self.detector_factory = detector_factory or detector_for
+        if mode not in {'general','ninja'}:
+            raise ValueError('Unknown operation mode')
+        self.detector_factory = detector_factory or (lambda directory: detector_for(directory, mode=mode))
         self.sessions = {}
         self.current = None
         self.handoff_ready = False
@@ -27,6 +29,72 @@ class MultiController(Controller):
         self.blind_progress = {}
         self.tick_now = 0.0
         self.completion_handed_off = set()
+        self.mode = mode
+        self.ninja_previews = {}
+        self.ninja_scan_at = -999.0
+        self.ninja_poll_at = None
+
+    def _ninja_target(self, windows, foreground, now):
+        """Read-only previews prioritize ready windows; never authorize input."""
+        if self.ninja_poll_at is None:
+            self.ninja_poll_at = now
+        if now-self.ninja_scan_at >= 1.0:
+            self.ninja_scan_at = now
+            old = self.ninja_previews
+            self.ninja_previews = {}
+            for window in windows:
+                if self.cancelled() or self.io.foreground() != foreground:
+                    self.ninja_previews.clear()
+                    return None
+                child = self.sessions[window.hwnd]
+                try:
+                    frame = self.io.capture(window)
+                    detection = child.detector.commander_detect(frame)
+                    bounds = child.detector.last_bounds
+                    action = detection.actions[0] if detection.actions else None
+                    valid = (action is not None and
+                             allowed_action(detection, action, bounds, frame.shape))
+                    previous = old.get(window.hwnd)
+                    stable = (valid and previous is not None and previous['window'] == window
+                              and now-previous['at'] <= 2.5
+                              and previous['scene'] == detection.state
+                              and previous['action'] is not None
+                              and abs(previous['action'][1]-action[1]) <= 4
+                              and abs(previous['action'][2]-action[2]) <= 4)
+                    self.ninja_previews[window.hwnd] = dict(window=window, scene=detection.state,
+                                                          action=action, stable=stable, at=now)
+                except (OSError, ValueError, RuntimeError) as error:
+                    self.record({'event':'ninja_preview_error','hwnd':window.hwnd,'message':str(error)})
+            if self.cancelled() or self.io.foreground() != foreground:
+                self.ninja_previews.clear()
+                return None
+        ready = []
+        for window in windows:
+            preview = self.ninja_previews.get(window.hwnd)
+            flow = self.sessions[window.hwnd].ninja
+            if (flow is None or preview is None or not preview['stable']
+                    or preview['window'] != window or now-preview['at'] > 1.5
+                    or now < self.retry_after.get(window.hwnd,0)):
+                continue
+            score = 0
+            if preview['scene'] == 'reward_claim' and flow.state != 'NINJA_WAIT_NEXT':
+                score = 2
+            if (preview['scene'] == 'known_wheel_start' and
+                    (flow.state != 'NINJA_WAIT_START' or
+                     (flow.deadline is not None and now >= flow.deadline))):
+                score = 1
+            if score:
+                ready.append((score,window.hwnd))
+        if not ready:
+            return self.current
+        # Equal priorities rotate from the current account, avoiding starvation.
+        ids = [window.hwnd for window in windows]
+        offset = ids.index(self.current)
+        chosen = max(ready,key=lambda item:(item[0],-((ids.index(item[1])-offset-1)%len(ids))))[1]
+        if chosen != self.current:
+            self.record({'event':'ninja_ready_browser','hwnd':chosen,
+                         'scene':self.ninja_previews[chosen]['scene']})
+        return chosen
 
     def _child_event(self, window, event):
         if event.get('state') == 'blind_box' and event.get('event') == 'target_change_observed':
@@ -38,6 +106,8 @@ class MultiController(Controller):
         self.resume_requested.set()
 
     def pause_all(self, reason):
+        self.ninja_previews.clear()
+        self.ninja_scan_at = -999.0
         if not self.pause_event.is_set():
             self.record({"event": "all_paused", "reason": reason})
         self.pause_reason = reason
@@ -50,6 +120,8 @@ class MultiController(Controller):
         self.status("paused", reason)
 
     def suspend_focus(self):
+        self.ninja_previews.clear()
+        self.ninja_scan_at = -999.0
         if not self.focus_suspended:
             self.record({'event': 'focus_suspended'})
             for child in self.sessions.values():
@@ -122,8 +194,22 @@ class MultiController(Controller):
             self.sessions[window.hwnd] = child
             self.recovery[window.hwnd] = {"unknown": 0, "refreshes": 0, "last": -999.0}
 
-    def _can_handoff(self, window, child):
+    def _can_handoff(self, window, child, *, fresh_detection=False):
         # Decisions follow a fresh detection, never the scene from before a switch.
+        # A finished self-cloud round has no action during its repeat cooldown;
+        # yield so another browser can keep progressing instead of pinning the
+        # scheduler on this board's non-actionable target-switch scene.
+        if (fresh_detection and child.target_switch_completed
+                and child.target_switch_phase == 'done'):
+            return True
+        pending = child.pending
+        if (pending and pending['state'] in {'reward_card_popup','known_wheel_start'}
+                and child.scene == pending['state'] and child.scene_streak >= 3
+                and pending.get('attempts', 1) >= 2
+                and self.tick_now - pending['at'] >= 3):
+            # Preserve this browser's confirmation; an ignored dismiss must
+            # not keep other accounts from handling their visible events.
+            return True
         unknown = child.scene in {None, 'wait', 'unrecognized', 'waiting_chrome'}
         unknown = unknown or child.snapshot()['state'] in {'unrecognized', 'window_size'}
         count = self.unknown_observations.get(window.hwnd, 0) + 1 if unknown else 0
@@ -156,9 +242,11 @@ class MultiController(Controller):
             self.unknown_observations[window.hwnd] = 0
             return True
         return (child.pending is None and child.scene_streak >= 2
-                and child.scene in {'main_auto', 'blind_box_complete'})
+                and child.scene in {'main_auto', 'blind_box_complete', 'ninja_running'})
 
     def _recover_blank_game(self, window, child, now):
+        if child.ninja is not None:
+            return False  # Unknown ninja animation is not board recovery evidence.
         state = self.recovery[window.hwnd]
         bounds = getattr(child.detector, 'last_bounds', None)
         if child.scene != 'wait' or bounds is None or bounds.width != 0:
@@ -258,7 +346,13 @@ class MultiController(Controller):
             self.sessions[self.current].break_confirmation()
             self.sessions[self.current].rect_streak = self.sessions[self.current].scene_streak = 0
         target = self.current
-        if len(windows) > 1 and self.handoff_ready:
+        if self.mode == 'ninja' and len(windows) > 1:
+            target = self._ninja_target(windows,foreground,now)
+            if target is None:
+                self.suspend_focus()
+                return IDLE_INTERVAL
+        if (len(windows) > 1 and self.handoff_ready and target == self.current
+                and (self.mode != 'ninja' or now-self.ninja_poll_at >= 5.0)):
             order = list(SUPPORTED_BROWSERS)
             ids = sorted(active, key=lambda hwnd: (order.index(active[hwnd].browser), hwnd))
             offset = ids.index(self.current)
@@ -268,6 +362,8 @@ class MultiController(Controller):
                     target = candidate
                     break
         if foreground != target:
+            if self.mode == 'ninja':
+                self.ninja_poll_at = now
             if self.stop_event.is_set() or self.pause_event.is_set():
                 return IDLE_INTERVAL
             self.io.activate(active[target], foreground)
@@ -298,7 +394,8 @@ class MultiController(Controller):
             child.status("unrecognized", f"此視窗暫時無法處理：{error}")
             self.record({"event": "window_error", "hwnd": target, "message": str(error)})
             interval = IDLE_INTERVAL
-        self.handoff_ready = self._can_handoff(active[target], child)
+        self.handoff_ready = self._can_handoff(active[target], child,
+                                                fresh_detection=fresh_detection)
         if fresh_detection and self._recover_blank_game(active[target], child, now):
             return ACTIVE_INTERVAL
         if self.pause_event.is_set():

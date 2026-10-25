@@ -1,13 +1,24 @@
-# Local build output and duplicate extracted release bundle
-/share-build-050/
-/releases/ShinchanHelper-0.1.50-win64/
-
-# Local captures and review material
-/candidates/
-/unknown_frames/
-/logs/
-/screenshots/
-
 # Python cache
 __pycache__/
 *.py[cod]
+
+# Private captures and operation data
+candidates/
+unknown_frames/
+logs/
+screenshots/
+**/codex-clipboard*.png
+**/螢幕擷取*.png
+**/events41/
+**/fixtures/
+
+# Local build output and duplicate extracted release bundles
+share-build-*/
+build/
+dist/
+work/
+run-*/
+releases/*-local/
+
+# Extracted release folders are reproducible duplicates; upload ZIP archives only
+releases/*-win64/

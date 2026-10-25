@@ -22,6 +22,21 @@ _EVENT_WORDS = {
     'expression': '000000000000083047bc33fe0180083065ac32763ffc09fe27bc32523ffc0c3007bc7bfe01800dfe24207bfe1ffc2ffeffbc33fc01802a302c1033fc01806bff613030607ffe480047fc30707ffe4800f1b07bfe06c00986f1b0718c0e4c09823ffc718c1c4c09fe3ffc33fc3c7c09fe333830606c3009fe761c33fe0cb809fe700833fe0f9c09825c0030600f8e090207fc60600c00080e0000000000000000',
 }
 
+# The title is the only allowed identifier for the board shown in the
+# supplied screenshot.  A compact binary glyph signature avoids triggering
+# the same bottom control on unrelated boards.
+_SELF_CLOUD_TITLE = np.unpackbits(np.frombuffer(bytes.fromhex(
+    '02000080000000000004100104201800060000c0000000fff80e18010620183c0600004000000007000c18010e207c0cfff80000007f00fffc0c18011ff84044fff87fff81ff81fffe1f3fc7fff852c7c0387fff8399c103061f3fc7ee2042c3c01800000718e1333611e0c1862042c0c0180000061860036611e0c187e1fe7efff8040c0618700b4011e0c18660c244fff8040c0418703b701100c3c620506cc018060804307040001f1883e7e0c27cc01806080470707ff8110c87062184c3fff806180470707ff8110f850e600002fff80618046060000011058d1ff83ffcc018061807e0e1fffe11018106203ffcc018043807c1c1fffe1101810620244cc018003807878038701f01810e60244cfff87fff80070070701f01811c10264cfff87fff800400fff8100f011818ffffc0180000000000ffdc000e010000ffff'
+), dtype=np.uint8)).reshape(20, 128).astype(bool)
+
+
+def _expanded(mask):
+    padded = np.pad(mask, 1)
+    return np.logical_or.reduce([
+        padded[y:y + mask.shape[0], x:x + mask.shape[1]]
+        for y in range(3) for x in range(3)
+    ])
+
 
 def _known_word(region, names, wine=False):
     if not region.size:
@@ -110,20 +125,33 @@ class FastDetector(ShinchanBot):
             return Bounds(0, 0)
         sample = img[int(h * 0.22):int(h * 0.95):4, :, :3].astype(np.int16)
         choices = []
-        for span in (1, 2):
+        for span, minimum_coverage in ((1, .65), (2, .65), (1, .55), (2, .55)):
+            if minimum_coverage < .65 and getattr(self, 'ninja_title_observation', False):
+                break
             # DPI resampling can spread one edge across two adjacent pixels.
             # Preserve the contrast/coverage tests, measuring across that span
             # only when the original single-pixel test found no valid pair.
             gradient = np.abs(sample[:, span:] - sample[:, :-span]).mean(axis=2)
             strength = gradient.mean(axis=0)
             coverage = (gradient > 18).mean(axis=0)
-            edges = np.flatnonzero((strength > 30) & (coverage > 0.65)) + 1
+            edges = np.flatnonzero((strength > 30) & (coverage > minimum_coverage)) + 1
             choices = [
                 (float(strength[left - 1] + strength[right - 1]), int(left), int(right))
                 for left in edges for right in edges
                 if 20 < left < right < w - 20
                 and max(200, h * 0.40) <= right - left <= min(700, h * 0.76)
             ]
+            if choices and minimum_coverage < .65:
+                # Snow against pale page borders loses edge coverage. Only
+                # accept a single plausible column with an actual glow ring;
+                # never relax the boundary check for arbitrary game scenes.
+                choices.sort(reverse=True)
+                best = choices[0]
+                if any(abs(left-best[1]) > 20 and score >= best[0]*.85
+                       for score, left, _ in choices[1:]):
+                    return Bounds(0, 0)
+                if not glow_ring_candidates(img, Bounds(best[1], best[2]))[0]:
+                    choices = []
             if choices:
                 break
         if not choices:
@@ -313,13 +341,13 @@ class FastDetector(ShinchanBot):
             highlighted.append(tuple(row_hits))
         return tuple(highlighted)
 
-    def commander_detect(self, img):
+    def commander_detect(self, img, skip_target_switch=False):
         bounds = self.commander_game_bounds(img)
         self.last_bounds = bounds
         if bounds.width == 0:
             return Detection("wait", reason="game column edges not confirmed")
         if 440 <= bounds.width <= 620:
-            return self._detect_at_bounds(img, bounds)
+            return self._detect_at_bounds(img, bounds, skip_target_switch=skip_target_switch)
         # Windows capture uses logical pixels. On a high-DPI laptop the same
         # visible game can be only 240-400 pixels wide. Normalize the confirmed
         # column for the existing image rules, then return ORIGINAL coordinates.
@@ -333,7 +361,7 @@ class FastDetector(ShinchanBot):
         self.prank_clicked_areas = [(round(x*sx), round(y*sy)) for x, y in history]
         self.last_bounds = scaled_bounds
         try:
-            result = self._detect_at_bounds(scaled, scaled_bounds)
+            result = self._detect_at_bounds(scaled, scaled_bounds, skip_target_switch=skip_target_switch)
         finally:
             self.prank_clicked_areas = history
             self.last_bounds = bounds
@@ -349,6 +377,37 @@ class FastDetector(ShinchanBot):
                        actions=tuple((kind, *point(x,y), label) for kind,x,y,label in result.actions),
                        rois=tuple((label, *point(x1,y1), *point(x2,y2))
                                   for label,x1,y1,x2,y2 in result.rois), meta=meta)
+
+    def _is_self_cloud_board(self, img, bounds):
+        """Match the known self-cloud board title, not generic board geometry."""
+        h = img.shape[0]
+        x1 = round(bounds.left + bounds.width * .33)
+        x2 = round(bounds.left + bounds.width * .72)
+        strip_height = max(1, round(h * .03))
+        # Browser chrome and DPI scaling shift the game title vertically in
+        # the captured top-level window. Keep the original position first,
+        # then try a few bounded offsets for shorter/high-DPI captures.
+        title_tops = dict.fromkeys(round(h * fraction) for fraction in (.14, .155, .17, .185))
+        for top in title_tops:
+            region = img[top:min(h, top + strip_height), x1:x2, :3].astype(np.int16)
+            if region.size == 0:
+                continue
+            r, g, b = region.transpose(2, 0, 1)
+            mask = (r < 115) & (g < 90) & (b < 135) & (r - g > 8)
+            yy, xx = np.where(mask)
+            if len(xx) < 100:
+                continue
+            glyphs = mask[yy.min():yy.max() + 1, xx.min():xx.max() + 1]
+            rows = np.minimum(((np.arange(20) + .5) * glyphs.shape[0] / 20).astype(int),
+                              glyphs.shape[0] - 1)
+            cols = np.minimum(((np.arange(128) + .5) * glyphs.shape[1] / 128).astype(int),
+                              glyphs.shape[1] - 1)
+            normalized = glyphs[rows[:, None], cols[None, :]]
+            precision = np.count_nonzero(normalized & _expanded(_SELF_CLOUD_TITLE)) / max(1, normalized.sum())
+            recall = np.count_nonzero(_SELF_CLOUD_TITLE & _expanded(normalized)) / _SELF_CLOUD_TITLE.sum()
+            if precision >= .94 and recall >= .94:
+                return True
+        return False
 
     @staticmethod
     def event_popup(img, bounds, bottom_center=False):
@@ -585,7 +644,57 @@ class FastDetector(ShinchanBot):
                     meta={'reward_layout':layout,'popup_signature':signature()})
         return None
 
-    def _detect_at_bounds(self, img, bounds):
+    def _detect_at_bounds(self, img, bounds, skip_target_switch=False):
+        if not skip_target_switch and self._is_self_cloud_board(img, bounds):
+            h = img.shape[0]
+            middle_white = self.commander_ratio(img, bounds, (.04, .20, .96, .55), 'white')
+            right_list_blue = self.commander_ratio(img, bounds, (.75, .42, .95, .86), 'bluebutton')
+            # The known target list is a white notebook over the self-cloud
+            # board, with blue refresh icons aligned at the right of its rows.
+            # A narrow logical-pixel capture is normalized with a bilinear
+            # resize in commander_detect(). This can lower the measured white
+            # ratio of the dimmed notebook panel from .458 to .450, so keep a
+            # small margin while retaining the independent blue-control check.
+            if middle_white > .43 and right_list_blue > .04:
+                # Click the random-selection label area itself; the blue
+                # refresh icon is a separate control on the same row.
+                select_x = round(bounds.left + bounds.width * .35)
+                select_y = round(h * .41)
+                refresh_x = round(bounds.left + bounds.width * .87)
+                refresh_y = round(h * .415)
+                close = self.event_popup(img, bounds, bottom_center=True)
+                close_meta = {}
+                close_rois = ()
+                if close is not None and close.actions:
+                    close_action = close.actions[0]
+                    close_meta['target_close'] = (close_action[1], close_action[2])
+                    close_rois = tuple(
+                        ('target_switch_close', x1, y1, x2, y2)
+                        for _label, x1, y1, x2, y2 in close.rois
+                    )
+                return Detection(
+                    'target_switch_popup', confidence=min(1.0, middle_white + right_list_blue),
+                    actions=(('click', select_x, select_y, 'target_random_select'),),
+                    reason='self-cloud target list with random row and right-side refresh controls',
+                    rois=(('target_random_select', bounds.left + int(bounds.width * .20), int(h * .365),
+                           bounds.left + int(bounds.width * .78), int(h * .465)),
+                          ('target_random_refresh', bounds.left + int(bounds.width * .81), int(h * .375),
+                           bounds.left + int(bounds.width * .94), int(h * .46)),
+                          *close_rois),
+                    meta={'random_refresh': (refresh_x, refresh_y), **close_meta},
+                )
+            bottom_beige = self.commander_ratio(img, bounds, (.04, .89, .96, .98), 'beige')
+            bottom_red = self.commander_ratio(img, bounds, (.20, .90, .80, .98), 'red')
+            if bottom_beige > .45 and bottom_red > .10:
+                x = round(bounds.left + bounds.width * .50)
+                y = round(h * .935)
+                return Detection(
+                    'target_switch_open', confidence=min(1.0, bottom_beige + bottom_red),
+                    actions=(('click', x, y, 'target_switch_open'),),
+                    reason='self-cloud board title and bottom switch-target control',
+                    rois=(('target_switch_open', bounds.left + int(bounds.width * .20), int(h * .90),
+                           bounds.left + int(bounds.width * .80), int(h * .98)),),
+                )
         event=self._known_event_panel(img,bounds)
         if event is not None:
             return event
