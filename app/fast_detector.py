@@ -419,7 +419,7 @@ class FastDetector(ShinchanBot):
         top, bottom = int(h*.22), int(h*.48)
         if bottom_center:
             left, right = int(bounds.left+bounds.width*.40), int(bounds.left+bounds.width*.60)
-            top, bottom = int(h*.87), int(h*.98)
+            top, bottom = int(h*.82), int(h*.98)
         rgb = img[top:bottom, left:right, :3].astype(np.int16)
         r,g,b = rgb.transpose(2,0,1)
         red = (r>165) & (r-g>65) & (r-b>45) & (g<150)
@@ -699,6 +699,10 @@ class FastDetector(ShinchanBot):
         if event is not None:
             return event
         popup = self.event_popup(img, bounds)
+        if popup is None:
+            # Announcement sheets place the same verified red-X/gold control
+            # at the bottom center instead of the usual upper-right corner.
+            popup = self.event_popup(img, bounds, bottom_center=True)
         if popup is not None:
             return popup
         profile_hint = (

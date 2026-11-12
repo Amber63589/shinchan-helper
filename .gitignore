@@ -13,6 +13,7 @@ screenshots/
 **/fixtures/
 
 # Local build output and duplicate extracted release bundles
+.share-build/
 share-build-*/
 build/
 dist/

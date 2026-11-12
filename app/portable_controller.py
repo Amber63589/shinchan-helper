@@ -168,7 +168,10 @@ class WindowsIO:
         name = ctypes.create_unicode_buffer(128)
         USER32.GetWindowTextW(hwnd, title, len(title))
         USER32.GetClassNameW(hwnd, name, len(name))
-        if not any(s in title.value.lower() for s in ("shinchan", "蠟筆小新", "クレヨンしんちゃん")):
+        lowered_title = title.value.lower()
+        has_game_name = any(s in lowered_title for s in ("shinchan", "蠟筆小新", "クレヨンしんちゃん"))
+        has_game_host = "g123" in lowered_title or "h5.g123.jp" in lowered_title
+        if not has_game_name or not has_game_host:
             return None
         pid = wintypes.DWORD()
         USER32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
@@ -318,6 +321,12 @@ def allowed_action(detection, action, bounds, shape):
             # Right-side decline only. Never authorize the adjacent price button.
             return (action in detection.actions and bounds.left+bounds.width*.60 < x < bounds.left+bounds.width*.83
                     and h*.80 < y < h*.94)
+        if detection.state == 'known_promo_abandon_confirm':
+            # The second confirmation has both a blue return button and a red
+            # abandon button. Authorize only the matched right-side red button.
+            return (action in detection.actions
+                    and bounds.left+bounds.width*.515 < x < bounds.left+bounds.width*.78
+                    and h*.696 < y < h*.753)
         if detection.state == 'known_share_close':
             if any(name == 'share_close_compact' for name, *_ in detection.rois):
                 return (action in detection.actions and bounds.left+bounds.width*.74 < x < bounds.left+bounds.width*.79
@@ -418,6 +427,7 @@ class Controller:
         self._lock = threading.Lock()
         self._status = dict(state="ready", detail="準備啟動", clicks=0, running=False,
                             capture_ms=0.0, detect_ms=0.0, loop_ms=0.0)
+        self._logged_state = None
         self.window = None
         self.selected_hwnd = None
         self.rect_streak = 0
@@ -467,8 +477,13 @@ class Controller:
             return self._status.copy()
 
     def status(self, state, detail, **values):
+        changed = False
         with self._lock:
+            changed = state != self._logged_state
+            self._logged_state = state
             self._status.update(state=state, detail=detail, **values)
+        if changed:
+            self.record({"event": "status_changed", "state": state, "detail": detail})
 
     def cancelled(self):
         # F8 pressed during a hold must pause immediately, even before next tick.
@@ -1263,6 +1278,7 @@ class Controller:
                                           backupCount=2, encoding="utf-8")
             handlers.append(handler)
             self.logger.addHandler(handler)
+            self.record({"event": "task_started", "mode": getattr(self, "mode", "general")})
             self.io = self.io or WindowsIO()
             self.detector = self.detector or detector_for(directory)
             self.status("starting", "3 秒後開始，請切回小新 Chrome／Brave 遊戲", running=True)
@@ -1281,7 +1297,10 @@ class Controller:
                 self.io.close()
             if mutex:
                 kernel.CloseHandle(mutex)
+            if self._status.get("state") != "error":
+                self.status("stopped", "已停止", running=False)
             for handler in handlers:
+                self.record({"event": "task_finished", "state": self._status.get("state", "stopped")})
                 self.logger.removeHandler(handler)
                 handler.close()
             with self._lock:
@@ -1305,6 +1324,13 @@ def run_self_test():
                        rois=(("purple_collect", 160, 610, 320, 790),))
     checks["brown_dice_guard"] = allowed_action(brown, brown.actions[0], Bounds(0, 480), (800, 900, 3))
     checks["purple_collection_guard"] = allowed_action(purple, purple.actions[0], Bounds(0, 480), (800, 900, 3))
+    abandon = Detection("known_promo_abandon_confirm",
+                        actions=(("click", 551, 733, "promo_abandon_confirm"),),
+                        rois=(("promo_abandon_confirm", 490, 704, 614, 762),))
+    checks["promo_abandon_confirm_red_button_only"] = (
+        allowed_action(abandon, abandon.actions[0], Bounds(242, 720), (1012, 962, 3))
+        and not allowed_action(abandon, ("click", 410, 733, "promo_abandon_confirm"),
+                               Bounds(242, 720), (1012, 962, 3)))
     detector = FastDetector.__new__(FastDetector)
     detector.prank_clicked_areas = []
     blank = np.zeros((822, 900, 3), np.uint8)
@@ -1316,7 +1342,7 @@ def run_self_test():
     packaged_references = references()
     checks["event_reference_keys"] = set(packaged_references) == set(SCREENS)
     checks["event_reference_arrays"] = all(len(v) >= 2 and all(a.shape == (32, 64, 3) and a.dtype == np.int16 for a in v) for v in packaged_references.values())
-    checks["event_reference_integrity"] = hashlib.sha256((Path(__file__).parent / "assets/event-references.npz").read_bytes()).hexdigest() == '75a927fca2fff51cdec03582baf2b05605ed8973840f0504564647166dc69edc'
+    checks["event_reference_integrity"] = hashlib.sha256((Path(__file__).parent / "assets/event-references.npz").read_bytes()).hexdigest() == '00717e4afcfcb0d9ad3587ea7edf8216eef3a921ac93ad0a386e84b1e0daaf13'
 
     return {"ok": all(checks.values()), "checks": checks, "desktop_access": False,
             "ai_calls": 0, "input_events": 0}

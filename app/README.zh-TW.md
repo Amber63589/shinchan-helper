@@ -1,12 +1,12 @@
-# 小新本機小幫手 v0.1.56 Windows 分享版
+# 小新自動玩 v0.1.59 Windows 分享版
 
-以目前 v0.1.56 本機版封裝，保留貓咪介面與遊戲操作邏輯。
+以 v0.1.59 封裝，使用草莓奶油控制室介面，保留禮包放棄與確認放棄連續辨識及原有遊戲操作邏輯。
 目標系統為 Windows 10／11 x64（64 位元），不需要 Python、Codex 或 API Key。
 
 ## 朋友如何使用
 1. 對 ZIP 按右鍵，選「全部解壓縮」，放在桌面或下載等可寫入資料夾。
 2. 保留整個資料夾，尤其 _internal；不要只搬走 EXE，也不要直接在 ZIP 裡開啟。
-3. 雙擊 ShinchanHelper.exe，確認標題 v0.1.56。已開著舊版時先停止並關閉舊版。
+3. 雙擊 ShinchanHelper.exe，開啟分享版。已開著舊版時先停止並關閉舊版。
 4. 使用自己的 Chrome、Brave、Firefox 或 Edge 登入遊戲，網頁縮放先設為 100%，視窗不要最小化。
 5. 按「開始」後依畫面提示切回遊戲；按「停止」或 ESC 停止。
 
@@ -25,3 +25,19 @@
 .\ShinchanHelper.exe --ui-smoke ui-smoke.json
 ```
 會寫入指定報告；ok 為 true 表示該項檢查通過。
+
+## 本機原始碼啟動
+
+在具備專案依賴的 Python 環境中，進入 `app` 資料夾後執行：
+
+```powershell
+python .\share_app.py
+```
+
+此工作環境可用 Codex 內附 Python 啟動：
+
+```powershell
+& "$env:USERPROFILE\.cache\codex-runtimes\codex-primary-runtime\dependencies\python\python.exe" .\share_app.py
+```
+
+新版分享包為 `releases/ShinchanHelper-0.1.59-win64.zip`；`ShinchanHelper-0.1.57-win64.zip` 與 `ShinchanHelper-0.1.56-win64-20261025.zip` 保留舊版。

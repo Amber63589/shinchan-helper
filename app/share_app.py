@@ -11,13 +11,14 @@ from pathlib import Path
 import queue
 import sys
 import threading
+import time
 import tkinter as tk
 from tkinter import messagebox, ttk
 from typing import Any
 from PIL import Image, ImageTk
 
 
-APP_TITLE = "小新小幫手 v0.1.56"
+APP_TITLE = "小新小幫手 v0.1.59"
 POLL_MS = 250
 STATE_LABELS = {
     'ninja_running': '忍者遊戲進行中',
@@ -92,7 +93,7 @@ class HelperApp:
     def __init__(self, root: tk.Tk, *, enable_logging: bool = True, mode: str = 'general') -> None:
         if mode not in {'general', 'ninja'}:
             raise ValueError('Unknown operation mode')
-        self.app_title = '忍者小幫手 v0.1.56' if mode == 'ninja' else APP_TITLE
+        self.app_title = '小新小幫手 v0.1.59 — 草莓奶油控制室'
         self.root = root
         self.controller: Any = None
         self.worker: threading.Thread | None = None
@@ -103,6 +104,7 @@ class HelperApp:
         self.closing = False
         self.last_error: str | None = None
         self.snapshot_error_reported = False
+        self.started_at: float | None = None
         if enable_logging:
             self.logger, self.log_dir = _make_logger()
         else:
@@ -119,10 +121,15 @@ class HelperApp:
     def _set_controls(self) -> None:
         stopping = self.run_active and self.stop_requested.is_set()
         paused = self.controller is not None and self.controller.pause_event.is_set()
-        self.start_button.configure(text="開始")
-        self.stop_button.configure(text="停止")
-        self.start_button.state(["disabled" if (self.run_active and not paused) or stopping or self.closing else "!disabled"])
-        self.stop_button.state(["disabled" if (not self.run_active) or stopping or self.closing else "!disabled"])
+        self.start_button.configure(text="▶  開始")
+        self.stop_button.configure(text="正在停止…" if stopping else "■  停止")
+        self.start_button.configure(state="disabled" if (self.run_active and not paused) or stopping or self.closing else "normal")
+        self.stop_button.configure(state="disabled" if (not self.run_active) or stopping or self.closing else "normal")
+        if hasattr(self, "pause_button"):
+            self.pause_button.configure(
+                text="▶  繼續" if paused else "Ⅱ  暫停",
+                state="normal" if self.run_active and self.controller is not None and not stopping and not self.closing else "disabled",
+            )
 
     def toggle_run(self) -> None:
         """Backward-compatible helper; the v0.1.37 UI exposes separate buttons."""
@@ -152,6 +159,7 @@ class HelperApp:
         self.snapshot_error_reported = False
         self.stop_requested.clear()
         self.run_active = True
+        self.started_at = time.monotonic()
         self.state_text.set("正在準備")
         self.detail_text.set("請回到小新 Chrome／Brave／Firefox／Edge 視窗；控制器啟動後有 3 秒準備時間。")
         self.metrics_text.set("點擊 0 次　擷取 — ms　辨識 — ms　每輪 — ms")
@@ -215,8 +223,6 @@ class HelperApp:
             return {}
         try:
             snapshot = self.controller.snapshot()
-            from red_theme import render_browsers
-            render_browsers(self, snapshot)
             self.metrics_text.set(
                 f"點擊 {snapshot.get('clicks', 0)} 次　"
                 f"擷取 {_milliseconds(snapshot.get('capture_ms'))} ms　"
@@ -273,6 +279,8 @@ class HelperApp:
             if self.worker is None or not self.worker.is_alive():
                 self.root.destroy()
                 return
+        from red_theme import render_dashboard
+        render_dashboard(self, final_snapshot)
         self._set_controls()
         self.root.after(POLL_MS, self._poll)
 
@@ -293,15 +301,25 @@ def _run_ui_smoke(mode: str = 'general') -> dict[str, Any]:
 
         def inspect_widgets() -> None:
             try:
+                root.deiconify()
+                root.geometry("1040x720")
+                root.update()
+                narrow_main_width = app.browser_row_frames[next(iter(app.browser_row_frames))][0].winfo_width()
+                root.geometry("1400x900")
+                root.update()
+                wide_main_width = app.browser_row_frames[next(iter(app.browser_row_frames))][0].winfo_width()
+                root.withdraw()
                 root.update_idletasks()
                 buttons = [str(app.start_button.cget("text")), str(app.stop_button.cget("text"))]
                 checks = {
                     "title": root.title() == app.app_title,
-                    "button_labels": buttons == ["開始", "停止"],
-                    "start_enabled": not app.start_button.instate(["disabled"]),
-                    "stop_disabled_before_start": app.stop_button.instate(["disabled"]),
-                    "two_controls_only": not hasattr(app, "pause_button"),
-                    "native_simple_ui": hasattr(app, "status_frame") and not hasattr(app, "surface"),
+                    "button_labels": buttons == ["▶  開始", "■  停止"],
+                    "start_enabled": app.start_button.cget("state") != "disabled",
+                    "stop_disabled_before_start": app.stop_button.cget("state") == "disabled",
+                    "pause_control_present": hasattr(app, "pause_button"),
+                    "pause_disabled_before_start": app.pause_button.cget("state") == "disabled",
+                    "dessert_control_ui": hasattr(app, "browser_rows") and hasattr(app, "total_clicks_text") and hasattr(app, "log_text") and hasattr(app, "dessert_banner"),
+                    "window_resize_reflows_browser_rows": wide_main_width > narrow_main_width > 0,
                     "direct_auto": not hasattr(app, "dry_run_checkbox") and not hasattr(app, "dry_run"),
                     "no_controller_created": app.controller is None,
                     "no_worker_started": app.worker is None and not app.run_active,
@@ -316,6 +334,7 @@ def _run_ui_smoke(mode: str = 'general') -> dict[str, Any]:
                     title=root.title(),
                     buttons=buttons,
                     requested_size=[root.winfo_reqwidth(), root.winfo_reqheight()],
+                    browser_row_widths=[narrow_main_width, wide_main_width],
                     desktop_capture=False,
                     input_sent=False,
                 )
@@ -382,3 +401,4 @@ def main(argv: list[str] | None = None, *, mode: str = 'general') -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

@@ -201,8 +201,16 @@ def glow_ring_candidates(img, bounds):
     confirmed_footer = pale_footer and red_footer
     fallback = (_fragmented_rings(region, game_width, x0, y0, confirmed_footer)
                 if confirmed_footer or not candidates else [])
-    if confirmed_footer and not candidates and not fallback:
-        fallback = _fragmented_rings(region, game_width, x0, y0, True, True)
+    cold_scene = float(((region[:, :, 2] > 170)
+                        & (region[:, :, 1] > 160)
+                        & (region[:, :, 0] < 235)).mean()) > .30
+    if not candidates and not fallback and cold_scene:
+        # The snow-themed right-glove board can show an amber ring without
+        # the prank footer or a connected white core. Limit the relaxed color
+        # path to cold, snow-heavy scenes so warm game boards cannot trigger it.
+        fallback = _fragmented_rings(
+            region, game_width, x0, y0, confirmed_footer, yellow_outline=True
+        )
     for candidate in fallback:
         if not any(np.hypot(candidate['x']-item['x'], candidate['y']-item['y'])
                    < max(candidate['radius'], item['radius']) for item in candidates):

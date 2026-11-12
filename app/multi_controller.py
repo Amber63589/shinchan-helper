@@ -32,39 +32,41 @@ class MultiController(Controller):
         self.mode = mode
         self.ninja_previews = {}
         self.ninja_scan_at = -999.0
+        self.ninja_scan_index = 0
+        self.ninja_scan_interval = 0.25
         self.ninja_poll_at = None
 
     def _ninja_target(self, windows, foreground, now):
         """Read-only previews prioritize ready windows; never authorize input."""
         if self.ninja_poll_at is None:
             self.ninja_poll_at = now
-        if now-self.ninja_scan_at >= 1.0:
+        if now-self.ninja_scan_at >= self.ninja_scan_interval:
             self.ninja_scan_at = now
-            old = self.ninja_previews
-            self.ninja_previews = {}
-            for window in windows:
-                if self.cancelled() or self.io.foreground() != foreground:
-                    self.ninja_previews.clear()
-                    return None
-                child = self.sessions[window.hwnd]
-                try:
-                    frame = self.io.capture(window)
-                    detection = child.detector.commander_detect(frame)
-                    bounds = child.detector.last_bounds
-                    action = detection.actions[0] if detection.actions else None
-                    valid = (action is not None and
-                             allowed_action(detection, action, bounds, frame.shape))
-                    previous = old.get(window.hwnd)
-                    stable = (valid and previous is not None and previous['window'] == window
-                              and now-previous['at'] <= 2.5
-                              and previous['scene'] == detection.state
-                              and previous['action'] is not None
-                              and abs(previous['action'][1]-action[1]) <= 4
-                              and abs(previous['action'][2]-action[2]) <= 4)
-                    self.ninja_previews[window.hwnd] = dict(window=window, scene=detection.state,
-                                                          action=action, stable=stable, at=now)
-                except (OSError, ValueError, RuntimeError) as error:
-                    self.record({'event':'ninja_preview_error','hwnd':window.hwnd,'message':str(error)})
+            self.ninja_scan_index %= len(windows)
+            window = windows[self.ninja_scan_index]
+            self.ninja_scan_index = (self.ninja_scan_index + 1) % len(windows)
+            if self.cancelled() or self.io.foreground() != foreground:
+                self.ninja_previews.clear()
+                return None
+            child = self.sessions[window.hwnd]
+            previous = self.ninja_previews.pop(window.hwnd, None)
+            try:
+                frame = self.io.capture(window)
+                detection = child.detector.commander_detect(frame)
+                bounds = child.detector.last_bounds
+                action = detection.actions[0] if detection.actions else None
+                valid = (action is not None and
+                         allowed_action(detection, action, bounds, frame.shape))
+                stable = (valid and previous is not None and previous['window'] == window
+                          and now-previous['at'] <= 2.5
+                          and previous['scene'] == detection.state
+                          and previous['action'] is not None
+                          and abs(previous['action'][1]-action[1]) <= 4
+                          and abs(previous['action'][2]-action[2]) <= 4)
+                self.ninja_previews[window.hwnd] = dict(window=window, scene=detection.state,
+                                                      action=action, stable=stable, at=now)
+            except (OSError, ValueError, RuntimeError) as error:
+                self.record({'event':'ninja_preview_error','hwnd':window.hwnd,'message':str(error)})
             if self.cancelled() or self.io.foreground() != foreground:
                 self.ninja_previews.clear()
                 return None
@@ -73,7 +75,7 @@ class MultiController(Controller):
             preview = self.ninja_previews.get(window.hwnd)
             flow = self.sessions[window.hwnd].ninja
             if (flow is None or preview is None or not preview['stable']
-                    or preview['window'] != window or now-preview['at'] > 1.5
+                    or preview['window'] != window or now-preview['at'] > 2.5
                     or now < self.retry_after.get(window.hwnd,0)):
                 continue
             score = 0
@@ -257,7 +259,10 @@ class MultiController(Controller):
         state["unknown"] += 1
         # Only fresh detections reach here. Reacquiring a browser does not
         # erase missing-game evidence, and pending input cannot hide it.
-        if (state["unknown"] < 3 or now - state['since'] < 8.0
+        # Let brief in-game transitions (about three seconds) finish before
+        # treating an unrecognized frame as a missing game and refreshing.
+        missing_seconds = 8.0
+        if (state["unknown"] < 3 or now - state['since'] < missing_seconds
                 or now - state["last"] < 30.0):
             return False
         if (self.cancelled() or self.io.foreground() != window.hwnd
@@ -275,7 +280,11 @@ class MultiController(Controller):
             child.rect_streak = child.scene_streak = 0
             self.record({"event":"game_refresh_requested", "browser":window.browser,
                          "hwnd":window.hwnd, "attempt":state["refreshes"]})
-            self.switch_notes[window.hwnd] = "遊戲畫面消失，已重新整理；等待主畫面"
+            self.switch_notes[window.hwnd] = (
+                "Edge 遊戲畫面消失，已重新整理；等待主畫面"
+                if window.browser == 'msedge.exe'
+                else "遊戲畫面消失，已重新整理；等待主畫面"
+            )
             return True
         return False
 
@@ -414,4 +423,4 @@ class MultiController(Controller):
                         browsers=browser_status,
                         clicks=sum(c.snapshot()['clicks'] for c in self.sessions.values()),
                         capture_ms=snap['capture_ms'], detect_ms=snap['detect_ms'], loop_ms=snap['loop_ms'])
-        return min(interval, 0.10)
+        return interval
