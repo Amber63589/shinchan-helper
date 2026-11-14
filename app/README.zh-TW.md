@@ -1,6 +1,6 @@
 # 小新自動玩 v0.1.59 Windows 分享版
 
-以 v0.1.59 封裝，使用草莓奶油控制室介面，保留禮包放棄與確認放棄連續辨識及原有遊戲操作邏輯。
+以 v0.1.59 封裝，使用草莓奶油控制室介面，並更新獎勵確認視窗辨識；其餘遊戲操作依既有安全條件執行。
 目標系統為 Windows 10／11 x64（64 位元），不需要 Python、Codex 或 API Key。
 
 ## 朋友如何使用
@@ -40,4 +40,4 @@ python .\share_app.py
 & "$env:USERPROFILE\.cache\codex-runtimes\codex-primary-runtime\dependencies\python\python.exe" .\share_app.py
 ```
 
-新版分享包為 `releases/ShinchanHelper-0.1.59-win64.zip`；`ShinchanHelper-0.1.57-win64.zip` 與 `ShinchanHelper-0.1.56-win64-20261025.zip` 保留舊版。
+新版分享包為 `releases/ShinchanHelper-0.1.59-win64-20261114.zip`；`ShinchanHelper-0.1.59-win64.zip`、`ShinchanHelper-0.1.57-win64.zip` 與 `ShinchanHelper-0.1.56-win64-20261025.zip` 保留舊版。

@@ -40,6 +40,7 @@ ALLOWED = {
     "target_switch_open": "target_switch_open",
     "activity_next_page": "activity_next_page",
     "reward_card_popup": "reward_card", "safe_close_popup": "safe_close",
+    "confirm_popup": "confirm",
 }
 ALLOWED.update(EVENT_ACTIONS)
 ACTIVE_INTERVAL = 0.10
@@ -346,8 +347,11 @@ def allowed_action(detection, action, bounds, shape):
                 and bounds.left+bounds.width*.30 < x < bounds.left+bounds.width*.70
                 and h*.72 < y < h*.94)
     if detection.state == "event_popup":
-        return (bounds.left + bounds.width*.70 < x < bounds.right - bounds.width*.025
-                and h*.22 < y < h*.48 and action in detection.actions)
+        top_right=(bounds.left+bounds.width*.70 < x < bounds.right-bounds.width*.025
+                   and h*.22 < y < h*.48)
+        bottom_center=(bounds.left+bounds.width*.40 < x < bounds.left+bounds.width*.60
+                       and h*.78 < y < h*.98)
+        return action in detection.actions and (top_right or bottom_center)
     if detection.state == "target_switch_open":
         return (bounds.left + bounds.width*.20 < x < bounds.right - bounds.width*.20
                 and h*.90 < y < h*.98 and action in detection.actions)
@@ -362,10 +366,13 @@ def allowed_action(detection, action, bounds, shape):
                     and h*.365 < y < h*.465 and action in detection.actions)
         return action[3] == "target_switch_close"
     if detection.state == "reward_claim":
-        if (detection.meta or {}).get("reward_layout") == "single":
+        if (detection.meta or {}).get("reward_layout") in {"single", "dimmed_reward"}:
             return (bounds.left + bounds.width * .40 <= x <= bounds.left + bounds.width * .60
                     and y >= h * .84 and action in detection.actions)
         return x >= bounds.left + bounds.width * 0.50 and y >= h * 0.84
+    if detection.state == "confirm_popup":
+        return (bounds.left+bounds.width*.46 < x < bounds.left+bounds.width*.54
+                and h*.72 < y < h*.84 and action in detection.actions)
     if detection.state == "reward_card_popup":
         if any(name == 'get_dismiss_side' for name, *_ in detection.rois):
             return (action in detection.actions
@@ -531,7 +538,7 @@ class Controller:
         retry_states = {"blind_box", "prank_building", "brown_dice", "purple_collection",
                         "profile_popup", "target_switch_popup", "event_popup",
                         "target_switch_open", "activity_next_page", "reward_claim", "reward_card_popup",
-                        "main_go", "jail_dice", "safe_close_popup"}
+                        "main_go", "jail_dice", "safe_close_popup", "confirm_popup"}
         retry_states.update(set(EVENT_ACTIONS)-{'known_flight_start'})
         if not pending or pending["state"] not in retry_states:
             return False
@@ -550,7 +557,7 @@ class Controller:
             "target_switch_open": "切換目標",
             "event_popup": "活動關閉", "activity_next_page": "下一頁",
             "reward_claim": "領取", "main_go": "GO", "jail_dice": "監獄骰子",
-            "safe_close_popup": "表情視窗關閉",
+            "safe_close_popup": "表情視窗關閉", "confirm_popup": "確定",
         }
         name = names.get(state, '已確認活動按鈕')
         interval = (BLIND_RETRY_INTERVAL if is_blind else
@@ -700,7 +707,7 @@ class Controller:
                 "purple_collection": {"main_auto", "main_go", "blind_box", "prank_building",
                                       "jail_dice", "reward_claim", "brown_dice"},
             }
-            for popup_state in ('reward_card_popup','safe_close_popup','profile_popup',
+            for popup_state in ('reward_card_popup','safe_close_popup','confirm_popup','profile_popup',
                                 'event_popup','target_switch_popup','activity_next_page', *EVENT_ACTIONS):
                 successors[popup_state] = (set(ALLOWED) | {'main_auto'}) - {popup_state}
             if self.scene_streak >= 3 and detection.state in successors.get(pending["state"], set()):
@@ -1049,7 +1056,7 @@ class Controller:
                         **measurements)
             return IDLE_INTERVAL
         dialogs = {'event_popup', 'profile_popup', 'target_switch_popup', 'activity_next_page',
-                   'reward_card_popup', 'safe_close_popup'}
+                   'reward_card_popup', 'safe_close_popup', 'confirm_popup'}
         dialogs.update(EVENT_ACTIONS)
         # Flight input is one start tap, not board AUTO or repeated flight taps.
         # Until its approved reward appears, even incidental colors stay inert.

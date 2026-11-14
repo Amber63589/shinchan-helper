@@ -19,6 +19,7 @@ _EVENT_WORDS = {
     'forward': '0801c030008000000c010008108000060c03000410600007fffff8003ffc00070000000470e000060000000470e000060000007fe08000067f801005fff800067f80100831e0000660801030208000067080107c3df000067f80103c3ff8000660801000208000006080100430e000007f8010043ffc00067f8010043ffc00060080100c000000078080100e000000068080f031ffff00000381e0003ffc0000',
     'claim_pair': '01800000000000000383fffc0fffc00003c3fff03fffe0000fe00f000f0ffffe1e780f0007033ffe7c38fff00703000efc18c03007ff1c0effe0c03007ff1c0e6fc0fff007031c0e0000fff007031c387ff8c03007ff06387ff8fff007ff07f80038c030070303f00060c030070303f00060fff0070f03f01fc0fff00fff03f00fc030003fff07f803c070e000033e3e01c3c03c0003fc0f0043801c00030006',
     'claim_single': '0381fff8000000000f87fff81fffe0000f801f801ffff0061fc00e000f879fff7c70fff00e071ffff039fff80f870c07f03980380fff1c07ffc180380fff1e0e0001fff80e070e0e000180380e070e0efff9fff80fff03b80079fff80f8f03f8007180380e0703f801f180380e0701f011c1fff80fbf01f01f8000007fff03f80f8060401fc70ffe0381f1f000079e0f01c7803800071c070007000800070000',
+    'confirm': '000008000001e00000000e000001e000ffe7fffc0001f800fffffffc0fffffff1e1f783c0fffffff1c00f7c00c00000f1c03f7c00c7fffcf7c07fffc00ffffc07ffffff0007fffc07fff87c00001e000fdffc7c000e1e000f1c3fff000e1e000f1c3c7c000e1fff0f1c387c003e1fff071c3fff003f1e0001fc3c7c007fde0001fc3c7c0071fe0001c03fffc0f0fffff1003fffc3c01ffff0003c000080007fe',
     'expression': '000000000000083047bc33fe0180083065ac32763ffc09fe27bc32523ffc0c3007bc7bfe01800dfe24207bfe1ffc2ffeffbc33fc01802a302c1033fc01806bff613030607ffe480047fc30707ffe4800f1b07bfe06c00986f1b0718c0e4c09823ffc718c1c4c09fe3ffc33fc3c7c09fe333830606c3009fe761c33fe0cb809fe700833fe0f9c09825c0030600f8e090207fc60600c00080e0000000000000000',
 }
 
@@ -411,7 +412,7 @@ class FastDetector(ShinchanBot):
 
     @staticmethod
     def event_popup(img, bounds, bottom_center=False):
-        """Require a red diagonal cross surrounded by gold in the upper right."""
+        """Require a red diagonal cross surrounded by gold in an approved close area."""
         if bounds.width <= 0:
             return None
         h, w = img.shape[:2]
@@ -419,7 +420,10 @@ class FastDetector(ShinchanBot):
         top, bottom = int(h*.22), int(h*.48)
         if bottom_center:
             left, right = int(bounds.left+bounds.width*.40), int(bounds.left+bounds.width*.60)
-            top, bottom = int(h*.82), int(h*.98)
+            # Some offer cards place the close control slightly above the
+            # usual announcement footer; include it while retaining the
+            # narrow centered red-cross/gold-ring match.
+            top, bottom = int(h*.78), int(h*.98)
         rgb = img[top:bottom, left:right, :3].astype(np.int16)
         r,g,b = rgb.transpose(2,0,1)
         red = (r>165) & (r-g>65) & (r-b>45) & (g<150)
@@ -608,6 +612,36 @@ class FastDetector(ShinchanBot):
                     reason='expression title, lower paper sheet and red X in gold circle',
                     meta={'popup_signature':signature()})
 
+        # A centered blue 確定 button appears on dimmed reward sheets such as
+        # the limited-card reveal. Verify both button geometry and its glyph;
+        # color alone must never authorize a click.
+        confirm_left=int(bounds.left+w*.25); confirm_top=int(h*.70)
+        confirm_area=self.crop(img,confirm_left,confirm_top,
+                               bounds.left+w*.75,int(h*.86))
+        cr,cg,cb=confirm_area.astype(np.int16).transpose(2,0,1)
+        confirm_blue=(cr<90)&(cg>160)&(cb>210)
+        if dim:
+            for count,_,_,ax,ay,bx,by in _components(confirm_blue):
+                cw,ch=bx-ax+1,by-ay+1
+                center_x=confirm_left+(ax+bx+1)/2
+                center_y=confirm_top+(ay+by+1)/2
+                if not (.30*w<cw<.43*w and .06*w<ch<.12*w
+                        and count/(cw*ch)>.65
+                        and bounds.left+w*.46<center_x<bounds.left+w*.54
+                        and h*.72<center_y<h*.84):
+                    continue
+                x1,y1=confirm_left+ax,confirm_top+ay
+                glyph=self.crop(img,x1+cw*.15,y1+ch*.18,
+                                x1+cw*.85,y1+ch*.82)
+                if not _known_word(glyph,('confirm',)):
+                    continue
+                x,y=round(center_x),round(center_y)
+                return Detection('confirm_popup',confidence=.97,
+                    actions=(('click',x,y,'confirm'),),
+                    rois=(('confirm',x1,y1,x1+cw,y1+ch),),
+                    reason='dimmed reward sheet with centered blue button and verified 確定 glyph',
+                    meta={'popup_signature':signature()})
+
         # Both supported reward layouts require the actual white 領取 glyphs,
         # not just blue fill. Never propose the orange 分享 control.
         left,top=int(bounds.left+w*.05),int(h*.86)
@@ -630,12 +664,17 @@ class FastDetector(ShinchanBot):
             layout=None
             if .60<relx<.85 and orange>.20 and paper>.35:
                 layout='pair'
-            elif .45<relx<.55 and float((region(.04,.15,.96,.24).max(axis=2)<155).mean())>.70:
-                flower=region(.08,.34,.92,.79).astype(np.int16)
-                fr,fg,fb=flower.transpose(2,0,1)
-                yellow=(fr>230)&(fg>210)&(fb<200)
-                if yellow.mean()>.40:
-                    layout='single'
+            elif .45<relx<.55 and dim:
+                layout='dimmed_reward'
+                top_is_dark = float((region(.04,.15,.96,.24).max(axis=2)<155).mean())>.70
+                if top_is_dark:
+                    flower=region(.08,.34,.92,.79).astype(np.int16)
+                    fr,fg,fb=flower.transpose(2,0,1)
+                    yellow=(fr>230)&(fg>210)&(fb<200)
+                    if yellow.mean()>.40:
+                        layout='single'
+                # Otherwise this is the centered prize over a dimmed game
+                # board, with only the blue 領取 button at the bottom.
             if layout:
                 return Detection('reward_claim',confidence=.97,
                     actions=(('click',x,y,'blue_claim'),),
