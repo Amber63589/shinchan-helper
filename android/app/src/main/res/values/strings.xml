@@ -1,0 +1,3 @@
+<resources>
+    <string name="accessibility_service_description">僅在使用者按下開始後，對已辨識且連續確認的 Ninja 開始／領取目標送出手勢；未知畫面停止。亦支援本 App 測試區的單次滑動。</string>
+</resources>

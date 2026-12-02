@@ -12,6 +12,9 @@ screenshots/
 **/events41/
 **/fixtures/
 
+**/.gradle/
+**/local.properties
+
 # Local build output and duplicate extracted release bundles
 .share-build/
 share-build-*/
