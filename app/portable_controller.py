@@ -41,13 +41,28 @@ ALLOWED = {
     "activity_next_page": "activity_next_page",
     "reward_card_popup": "reward_card", "safe_close_popup": "safe_close",
     "confirm_popup": "confirm",
+    "firework_continue": "firework_continue",
+    "firework_close": "firework_close",
+    "fruit_box": "fruit_box",
 }
 ALLOWED.update(EVENT_ACTIONS)
 ACTIVE_INTERVAL = 0.10
 IDLE_INTERVAL = 0.50
+MAX_IDLE_INTERVAL = 1.00
 PRANK_RETRY_INTERVAL = 8.0
 BLIND_RETRY_INTERVAL = 3.0
 CONFIRM_NOTICE_INTERVAL = 10.0
+MAX_FRAME_AGE = 2.50
+
+
+@dataclass(frozen=True)
+class FrameStamp:
+    hwnd: int
+    rect: tuple[int, int, int, int]
+    dpi: int
+    generation: int
+    sequence: int
+    captured_at: float
 
 
 @dataclass(frozen=True)
@@ -373,6 +388,17 @@ def allowed_action(detection, action, bounds, shape):
     if detection.state == "confirm_popup":
         return (bounds.left+bounds.width*.46 < x < bounds.left+bounds.width*.54
                 and h*.72 < y < h*.84 and action in detection.actions)
+    if detection.state == "firework_continue":
+        return (bounds.left+bounds.width*.50 < x < bounds.left+bounds.width*.78
+                and h*.74 < y < h*.86 and action in detection.actions)
+    if detection.state == "firework_close":
+        return (bounds.left+bounds.width*.80 < x < bounds.left+bounds.width*.96
+                and h*.15 < y < h*.27 and action in detection.actions)
+    if detection.state == "fruit_box":
+        return (bounds.left+bounds.width*.08 < x < bounds.left+bounds.width*.92
+                and h*.70 < y < h*.86 and action in detection.actions
+                and any(name == "fruit_box" and x1 <= x <= x2 and y1 <= y <= y2
+                        for name, x1, y1, x2, y2 in detection.rois))
     if detection.state == "reward_card_popup":
         if any(name == 'get_dismiss_side' for name, *_ in detection.rois):
             return (action in detection.actions
@@ -449,10 +475,17 @@ class Controller:
         self.completed_rounds = 0
         self.last_f8 = False
         self.logger = None
+        self._last_throttled_key = None
+        self._throttled_count = 0
+        self._last_throttled_at = 0.0
         self.previous_scene = None
         self.last_detection_reason = ""
         self.last_action = None
         self.last_frame = None
+        self.frame_sequence = 0
+        self.window_generation = 0
+        self.last_frame_stamp = None
+        self.max_frame_age = MAX_FRAME_AGE
         self.fresh_rings = ()
         self.prank_active = False
         self.prank_interrupted = False
@@ -511,8 +544,29 @@ class Controller:
         return not self.stop_event.is_set()
 
     def record(self, event):
-        if self.logger:
-            self.logger.info(json.dumps({"time": datetime.now().isoformat(), **event}, ensure_ascii=False))
+        if not self.logger:
+            return
+        name = event.get("event")
+        now = time.perf_counter()
+        if name in {"unknown_scene", "stalled_confirmation"}:
+            key = (name, event.get("state"), event.get("reason"))
+            if key == self._last_throttled_key and now - self._last_throttled_at < 15.0:
+                self._throttled_count += 1
+                return
+            if self._throttled_count > 0:
+                event = {**event, "suppressed_count": self._throttled_count}
+            self._last_throttled_key = key
+            self._throttled_count = 0
+            self._last_throttled_at = now
+        elif self._throttled_count > 0:
+            self.logger.info(json.dumps({
+                "time": datetime.now().isoformat(),
+                "event": "throttled_events_summary",
+                "suppressed_count": self._throttled_count,
+            }, ensure_ascii=False))
+            self._last_throttled_key = None
+            self._throttled_count = 0
+        self.logger.info(json.dumps({"time": datetime.now().isoformat(), **event}, ensure_ascii=False))
 
     def scene_event(self, event, detection, action=None):
         self.record({'event':event, 'state':detection.state,
@@ -522,6 +576,7 @@ class Controller:
                      'reason':detection.reason})
 
     def break_confirmation(self):
+        self.last_frame_stamp = None
         if self.target_switch_phase:
             self.record({"event": "target_switch_sequence_revalidated", "reason": "focus_or_pause"})
             self.target_switch_phase_at = time.perf_counter()
@@ -532,13 +587,39 @@ class Controller:
             self.pending["candidate"] = None
             self.pending["retry_patch"] = None
 
+    def _emit_fresh(self, window, action, stamp=None, *, now=None):
+        """Reject stale or layout-mismatched frames before emitting input."""
+        active_stamp = self.last_frame_stamp if stamp is None else stamp
+        if active_stamp is None:
+            self.record({"event": "stale_frame_blocked", "reason": "missing_stamp",
+                         "action": action[3] if len(action) >= 4 else None})
+            return InputResult(False, False)
+        if (active_stamp.generation != self.window_generation
+                or active_stamp.hwnd != window.hwnd
+                or active_stamp.rect != window.rect
+                or active_stamp.dpi != window.dpi):
+            self.record({"event": "stale_frame_blocked", "reason": "window_layout_changed",
+                         "sequence": active_stamp.sequence,
+                         "action": action[3] if len(action) >= 4 else None})
+            return InputResult(False, False)
+        check_now = time.perf_counter() if now is None else now
+        age = check_now - active_stamp.captured_at
+        if age < 0 or age > self.max_frame_age:
+            self.record({"event": "stale_frame_blocked", "reason": "frame_expired",
+                         "sequence": active_stamp.sequence,
+                         "age_ms": round(age * 1000, 1),
+                         "action": action[3] if len(action) >= 4 else None})
+            return InputResult(False, False)
+        return self.io.emit(window, action, self.cancelled)
+
     def retry_unconfirmed(self, now, measurements, detection=None, bounds=None, frame=None):
         """Retry only after the same target is freshly re-detected and stable."""
         pending = self.pending
         retry_states = {"blind_box", "prank_building", "brown_dice", "purple_collection",
                         "profile_popup", "target_switch_popup", "event_popup",
                         "target_switch_open", "activity_next_page", "reward_claim", "reward_card_popup",
-                        "main_go", "jail_dice", "safe_close_popup", "confirm_popup"}
+                        "main_go", "jail_dice", "safe_close_popup", "confirm_popup",
+                        "firework_continue", "firework_close", "fruit_box"}
         retry_states.update(set(EVENT_ACTIONS)-{'known_flight_start'})
         if not pending or pending["state"] not in retry_states:
             return False
@@ -558,6 +639,8 @@ class Controller:
             "event_popup": "活動關閉", "activity_next_page": "下一頁",
             "reward_claim": "領取", "main_go": "GO", "jail_dice": "監獄骰子",
             "safe_close_popup": "表情視窗關閉", "confirm_popup": "確定",
+            "firework_continue": "煙火挑戰繼續", "firework_close": "煙火挑戰關閉",
+            "fruit_box": "水果箱子",
         }
         name = names.get(state, '已確認活動按鈕')
         interval = (BLIND_RETRY_INTERVAL if is_blind else
@@ -620,7 +703,7 @@ class Controller:
             pending["retry_patch"] = None
 
         if retry_action is not None and elapsed >= interval:
-            result = self.io.emit(self.window, retry_action, self.cancelled)
+            result = self._emit_fresh(self.window, retry_action)
             if result.sent:
                 clicks = self.snapshot()["clicks"] + 1
                 pending.update(action=retry_action, before=target_patch(frame, retry_action),
@@ -776,7 +859,7 @@ class Controller:
                     self.ninja.state, **measurements)
         if plan is None or self.dry_run or self.cancelled() or not self.ninja.valid(plan):
             return IDLE_INTERVAL
-        result = self.io.emit(window, plan[2], self.cancelled)
+        result = self._emit_fresh(window, plan[2])
         if result.sent and self.ninja.sent(plan, now):
             self.last_action = plan[2]
             clicks = self.snapshot()['clicks'] + 1
@@ -817,12 +900,24 @@ class Controller:
             return IDLE_INTERVAL
         if self.selected_hwnd is None:
             self.selected_hwnd = window.hwnd
-        if self.window != window:
+        same_layout = (
+            self.window is not None
+            and self.window.hwnd == window.hwnd
+            and self.window.rect == window.rect
+            and self.window.dpi == window.dpi
+            and self.window.browser == window.browser
+            and self.window.pid == window.pid
+        )
+        if not same_layout:
+            self.window_generation += 1
+            self.last_frame_stamp = None
             if self.pending:
                 self.break_confirmation()
                 self.status("stabilizing", "視窗移動了，位置穩定後會重新確認並自動繼續")
             self.window = window
             self.rect_streak = self.scene_streak = 0
+        else:
+            self.window = window
         self.rect_streak += 1
         if self.rect_streak < 3 or self.pause_event.is_set():
             if not self.pause_event.is_set():
@@ -831,6 +926,15 @@ class Controller:
         started = time.perf_counter()
         frame = self.io.capture(window)
         captured = time.perf_counter()
+        self.frame_sequence += 1
+        self.last_frame_stamp = FrameStamp(
+            hwnd=window.hwnd,
+            rect=window.rect,
+            dpi=window.dpi,
+            generation=self.window_generation,
+            sequence=self.frame_sequence,
+            captured_at=captured,
+        )
         if self.io.game_window() != window:
             self.break_confirmation()
             self.rect_streak = self.scene_streak = 0
@@ -838,8 +942,12 @@ class Controller:
             return IDLE_INTERVAL
         detection = self.detector.commander_detect(frame)
         bounds = self.detector.last_bounds
-        self_cloud_match = getattr(self.detector, "_is_self_cloud_board", None)
-        self_cloud_board = bool(self_cloud_match and self_cloud_match(frame, bounds))
+        cached_self_cloud = getattr(self.detector, "_last_self_cloud_board", None)
+        if cached_self_cloud is not None:
+            self_cloud_board = bool(cached_self_cloud)
+        else:
+            self_cloud_match = getattr(self.detector, "_is_self_cloud_board", None)
+            self_cloud_board = bool(self_cloud_match and self_cloud_match(frame, bounds))
         if (self_cloud_board and self.target_switch_completed
                 and now >= self.target_switch_repeat_after):
             self.target_switch_completed = False
@@ -937,7 +1045,7 @@ class Controller:
                             or not allowed_action(detection, retry_action, bounds, frame.shape)):
                         self.status("waiting_change", "隨機選擇按鈕未通過重新辨識，暫不點擊", **measurements)
                         return IDLE_INTERVAL
-                    result = self.io.emit(window, retry_action, self.cancelled)
+                    result = self._emit_fresh(window, retry_action)
                     if result.sent:
                         self.target_random_attempts = attempts + 1
                         self.target_switch_phase_at = now
@@ -968,7 +1076,7 @@ class Controller:
                     self.status("dry_run", f"預覽模式：找到隨機刷新按鈕（位置 {refresh_point[0]}, {refresh_point[1]}）", **measurements)
                     return ACTIVE_INTERVAL
                 else:
-                    result = self.io.emit(window, refresh_action, self.cancelled)
+                    result = self._emit_fresh(window, refresh_action)
                     if result.sent:
                         self.target_switch_phase = "close_ready"
                         self.target_switch_phase_at = now
@@ -1001,7 +1109,7 @@ class Controller:
                     self.status("dry_run", "預覽模式：已完成隨機刷新，辨識到名單底部叉叉", **measurements)
                     return ACTIVE_INTERVAL
                 else:
-                    result = self.io.emit(window, close_action, self.cancelled)
+                    result = self._emit_fresh(window, close_action)
                     if result.sent:
                         self.target_switch_close_attempts = 1
                         self.target_switch_phase = "wait_close"
@@ -1023,7 +1131,7 @@ class Controller:
                         and self.target_switch_close_attempts < 3):
                     close_action = ("click", *close_point, "target_switch_close")
                     if allowed_action(detection, close_action, bounds, frame.shape):
-                        result = self.io.emit(window, close_action, self.cancelled)
+                        result = self._emit_fresh(window, close_action)
                         if result.sent:
                             self.target_switch_close_attempts += 1
                             self.target_switch_phase_at = now
@@ -1056,7 +1164,8 @@ class Controller:
                         **measurements)
             return IDLE_INTERVAL
         dialogs = {'event_popup', 'profile_popup', 'target_switch_popup', 'activity_next_page',
-                   'reward_card_popup', 'safe_close_popup', 'confirm_popup'}
+                   'reward_card_popup', 'safe_close_popup', 'confirm_popup',
+                   'firework_continue', 'firework_close', 'fruit_box'}
         dialogs.update(EVENT_ACTIONS)
         # Flight input is one start tap, not board AUTO or repeated flight taps.
         # Until its approved reward appears, even incidental colors stay inert.
@@ -1233,7 +1342,7 @@ class Controller:
             self.status("confirming", "再次確認場景", **measurements)
             return ACTIVE_INTERVAL
         # emit() rechecks focus, game identity, rectangle, occlusion and stop.
-        result = self.io.emit(window, action, self.cancelled)
+        result = self._emit_fresh(window, action)
         if result.sent:
             self.last_action = action
             if detection.state == "target_switch_popup" and action[3] == "target_random_select":
@@ -1291,9 +1400,16 @@ class Controller:
             self.status("starting", "3 秒後開始，請切回小新 Chrome／Brave 遊戲", running=True)
             if not self.wait_for_start():
                 return
+            idle_streak = 0
             while not self.stop_event.is_set():
                 started = time.perf_counter()
                 interval = self.tick()
+                multi_active = len(getattr(self, "sessions", ())) > 1
+                if not multi_active and interval >= IDLE_INTERVAL and self.pending is None:
+                    idle_streak = min(idle_streak + 1, 5)
+                    interval = min(MAX_IDLE_INTERVAL, interval + idle_streak * 0.10)
+                else:
+                    idle_streak = 0
                 # At least 20 ms rest even on slow hardware; event wait stops promptly.
                 self.stop_event.wait(max(0.02, interval - (time.perf_counter() - started)))
         except Exception as exc:

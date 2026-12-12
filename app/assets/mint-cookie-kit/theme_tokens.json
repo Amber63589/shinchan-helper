@@ -1,0 +1,29 @@
+{
+  "theme_name": "薄荷餅乾工坊 (Mint Cookie Studio)",
+  "colors": {
+    "cream": "#FFF4DC",
+    "paper": "#FFFDF8",
+    "mint": "#A3E4B5",
+    "mint_deep": "#5BC47F",
+    "mint_soft": "#E9FAEE",
+    "gold": "#F9C74F",
+    "gold_soft": "#FFF5D6",
+    "pink": "#F78FB3",
+    "pink_soft": "#FFEAF2",
+    "ink": "#2F353B",
+    "muted": "#6C737B"
+  },
+  "border_width_px": 2,
+  "card_radius_px": 16,
+  "button_radius_px": 12,
+  "font_windows": "Microsoft JhengHei UI",
+  "assets": {
+    "windows_ico": "shinchan_helper.ico",
+    "header_banner": "mint_cookie_header_banner.png",
+    "icon_master_square": "app_icon_square_1024.png",
+    "icon_master_rounded": "app_icon_rounded_1024.png",
+    "icon_master_transparent": "app_icon_transparent_1024.png",
+    "android_res_dir": "android-res/",
+    "ui_icons_dir": "icons/"
+  }
+}

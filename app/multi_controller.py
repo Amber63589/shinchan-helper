@@ -1,6 +1,7 @@
 """One input owner; independent sessions and recoverable focus suspension."""
 import threading
 import time
+import numpy as np
 from PIL import Image
 
 from portable_controller import Controller, ACTIVE_INTERVAL, IDLE_INTERVAL, data_directory, detector_for, allowed_action
@@ -8,7 +9,10 @@ from browser_registry import SUPPORTED_BROWSERS
 
 
 class MultiController(Controller):
-    UNKNOWN_OBSERVATIONS = 12
+    UNKNOWN_OBSERVATIONS = 4
+    FROZEN_REFRESH_SECONDS = 60.0
+    FROZEN_DIFF_THRESHOLD = 2.0
+    FROZEN_MIN_OBSERVATIONS = 5
 
     def __init__(self, *, io=None, detector_factory=None, mode='general'):
         super().__init__(io=io)
@@ -26,6 +30,7 @@ class MultiController(Controller):
         self.retry_after = {}
         self.switch_notes = {}
         self.recovery = {}
+        self.frozen_state = {}
         self.blind_progress = {}
         self.tick_now = 0.0
         self.completion_handed_off = set()
@@ -43,33 +48,39 @@ class MultiController(Controller):
         if now-self.ninja_scan_at >= self.ninja_scan_interval:
             self.ninja_scan_at = now
             self.ninja_scan_index %= len(windows)
-            window = windows[self.ninja_scan_index]
-            self.ninja_scan_index = (self.ninja_scan_index + 1) % len(windows)
-            if self.cancelled() or self.io.foreground() != foreground:
-                self.ninja_previews.clear()
-                return None
-            child = self.sessions[window.hwnd]
-            previous = self.ninja_previews.pop(window.hwnd, None)
-            try:
-                frame = self.io.capture(window)
-                detection = child.detector.commander_detect(frame)
-                bounds = child.detector.last_bounds
-                action = detection.actions[0] if detection.actions else None
-                valid = (action is not None and
-                         allowed_action(detection, action, bounds, frame.shape))
-                stable = (valid and previous is not None and previous['window'] == window
-                          and now-previous['at'] <= 2.5
-                          and previous['scene'] == detection.state
-                          and previous['action'] is not None
-                          and abs(previous['action'][1]-action[1]) <= 4
-                          and abs(previous['action'][2]-action[2]) <= 4)
-                self.ninja_previews[window.hwnd] = dict(window=window, scene=detection.state,
-                                                      action=action, stable=stable, at=now)
-            except (OSError, ValueError, RuntimeError) as error:
-                self.record({'event':'ninja_preview_error','hwnd':window.hwnd,'message':str(error)})
-            if self.cancelled() or self.io.foreground() != foreground:
-                self.ninja_previews.clear()
-                return None
+            window = None
+            for _ in range(len(windows)):
+                candidate = windows[self.ninja_scan_index]
+                self.ninja_scan_index = (self.ninja_scan_index + 1) % len(windows)
+                if now >= self.retry_after.get(candidate.hwnd, 0):
+                    window = candidate
+                    break
+            if window is not None:
+                if self.cancelled() or self.io.foreground() != foreground:
+                    self.ninja_previews.clear()
+                    return None
+                child = self.sessions[window.hwnd]
+                previous = self.ninja_previews.pop(window.hwnd, None)
+                try:
+                    frame = self.io.capture(window)
+                    detection = child.detector.commander_detect(frame)
+                    bounds = child.detector.last_bounds
+                    action = detection.actions[0] if detection.actions else None
+                    valid = (action is not None and
+                             allowed_action(detection, action, bounds, frame.shape))
+                    stable = (valid and previous is not None and previous['window'] == window
+                              and now-previous['at'] <= 2.5
+                              and previous['scene'] == detection.state
+                              and previous['action'] is not None
+                              and abs(previous['action'][1]-action[1]) <= 4
+                              and abs(previous['action'][2]-action[2]) <= 4)
+                    self.ninja_previews[window.hwnd] = dict(window=window, scene=detection.state,
+                                                          action=action, stable=stable, at=now)
+                except (OSError, ValueError, RuntimeError) as error:
+                    self.record({'event':'ninja_preview_error','hwnd':window.hwnd,'message':str(error)})
+                if self.cancelled() or self.io.foreground() != foreground:
+                    self.ninja_previews.clear()
+                    return None
         ready = []
         for window in windows:
             preview = self.ninja_previews.get(window.hwnd)
@@ -110,6 +121,7 @@ class MultiController(Controller):
     def pause_all(self, reason):
         self.ninja_previews.clear()
         self.ninja_scan_at = -999.0
+        self.frozen_state.clear()
         if not self.pause_event.is_set():
             self.record({"event": "all_paused", "reason": reason})
         self.pause_reason = reason
@@ -124,6 +136,7 @@ class MultiController(Controller):
     def suspend_focus(self):
         self.ninja_previews.clear()
         self.ninja_scan_at = -999.0
+        self.frozen_state.clear()
         if not self.focus_suspended:
             self.record({'event': 'focus_suspended'})
             for child in self.sessions.values():
@@ -177,7 +190,7 @@ class MultiController(Controller):
                      getattr(previous, 'pid', None) != getattr(fresh, 'pid', None))):
                 self.record({'event': 'session_removed', 'hwnd': hwnd})
                 del self.sessions[hwnd]
-                for values in (self.recovery, self.retry_after, self.switch_notes,
+                for values in (self.recovery, self.frozen_state, self.retry_after, self.switch_notes,
                                self.blind_progress, self.unknown_observations):
                     values.pop(hwnd, None)
                 if self.current == hwnd:
@@ -197,12 +210,13 @@ class MultiController(Controller):
             self.recovery[window.hwnd] = {"unknown": 0, "refreshes": 0, "last": -999.0}
 
     def _can_handoff(self, window, child, *, fresh_detection=False):
-        # Decisions follow a fresh detection, never the scene from before a switch.
+        # Decisions follow a fresh detection, never a stabilizing tick or stale scene.
+        if not fresh_detection:
+            return False
         # A finished self-cloud round has no action during its repeat cooldown;
         # yield so another browser can keep progressing instead of pinning the
         # scheduler on this board's non-actionable target-switch scene.
-        if (fresh_detection and child.target_switch_completed
-                and child.target_switch_phase == 'done'):
+        if child.target_switch_completed and child.target_switch_phase == 'done':
             return True
         pending = child.pending
         if (pending and pending['state'] in {'reward_card_popup','known_wheel_start'}
@@ -288,6 +302,76 @@ class MultiController(Controller):
             return True
         return False
 
+    @staticmethod
+    def _frozen_sample(frame, bounds):
+        """Downsample the active game column into a tiny int16 grid for freeze checks."""
+        if frame is None or getattr(frame, "ndim", 0) < 3:
+            return None
+        h, w = frame.shape[:2]
+        if h < 64 or w < 64:
+            return None
+        if bounds is not None and bounds.width > 0:
+            x1 = max(0, min(w - 1, int(bounds.left)))
+            x2 = max(x1 + 1, min(w, int(bounds.right)))
+        else:
+            x1, x2 = 0, w
+        y1, y2 = int(h * 0.18), int(h * 0.92)
+        if y2 <= y1 + 16 or x2 <= x1 + 16:
+            return None
+        step_y = max(1, (y2 - y1) // 32)
+        step_x = max(1, (x2 - x1) // 32)
+        return frame[y1:y2:step_y, x1:x2:step_x, :3].astype(np.int16).copy()
+
+    def _recover_frozen_game(self, window, child, now):
+        """Refresh any managed browser whose game canvas has not moved for 60 seconds."""
+        if child.ninja is not None:
+            return False
+        frame = getattr(child, "last_frame", None)
+        bounds = getattr(child.detector, "last_bounds", None)
+        sample = self._frozen_sample(frame, bounds)
+        if sample is None:
+            return False
+        state = self.frozen_state.get(window.hwnd)
+        if (state is None or state["sample"].shape != sample.shape
+                or float(np.abs(sample - state["sample"]).mean()) >= self.FROZEN_DIFF_THRESHOLD):
+            last_refresh = -999.0 if state is None else state["last_refresh"]
+            self.frozen_state[window.hwnd] = {
+                "sample": sample,
+                "since": now,
+                "observations": 1,
+                "last_refresh": last_refresh,
+            }
+            return False
+        state["observations"] += 1
+        frozen_seconds = now - state["since"]
+        if (state["observations"] < self.FROZEN_MIN_OBSERVATIONS
+                or frozen_seconds < self.FROZEN_REFRESH_SECONDS
+                or now - state["last_refresh"] < self.FROZEN_REFRESH_SECONDS):
+            return False
+        if (self.cancelled() or self.io.foreground() != window.hwnd
+                or self.io.game_window() != window):
+            return False
+        if self.io.refresh(window, self.cancelled):
+            state["last_refresh"] = now
+            state["since"] = now
+            state["observations"] = 0
+            child.pending = None
+            child.auto_observation = None
+            child.detector.prank_clicked_areas.clear()
+            child.fresh_rings = ()
+            child.prank_active = child.prank_interrupted = False
+            child.rect_streak = child.scene_streak = 0
+            self.unknown_observations[window.hwnd] = 0
+            self.record({
+                "event": "frozen_game_refresh_requested",
+                "browser": window.browser,
+                "hwnd": window.hwnd,
+                "frozen_seconds": round(frozen_seconds, 1),
+            })
+            self.switch_notes[window.hwnd] = "遊戲畫面卡住超過 60 秒，已自動重新整理"
+            return True
+        return False
+
     def tick(self, now=None):
         now = time.perf_counter() if now is None else now
         self.tick_now = now
@@ -325,13 +409,14 @@ class MultiController(Controller):
                 self.switch_notes.pop(target, None)
                 self.sessions[target].break_confirmation()
                 self.sessions[target].rect_streak = self.sessions[target].scene_streak = 0
+                self.unknown_observations[target] = 0
                 self.record({'event':'switch_confirmed', 'target':target, 'before':switch['origin'], 'after':foreground})
                 return ACTIVE_INTERVAL
             if now < switch['deadline'] and target in active:
                 self.status('stabilizing', '正在確認瀏覽器切換，最多等待 1 秒')
                 return ACTIVE_INTERVAL
             self.switching = None
-            self.retry_after[target] = now + 5.0
+            self.retry_after[target] = now + 2.0
             self.switch_notes[target] = '切換未成功，稍後重試'
             self.record({'event':'switch_timeout', 'target':target, 'before':switch['origin'], 'after':foreground})
             if foreground not in active:
@@ -352,6 +437,7 @@ class MultiController(Controller):
         if self.current not in active or foreground != self.current:
             self.current = foreground if foreground in active else windows[0].hwnd
             self.handoff_ready = False
+            self.unknown_observations[self.current] = 0
             self.sessions[self.current].break_confirmation()
             self.sessions[self.current].rect_streak = self.sessions[self.current].scene_streak = 0
         target = self.current
@@ -407,6 +493,8 @@ class MultiController(Controller):
                                                 fresh_detection=fresh_detection)
         if fresh_detection and self._recover_blank_game(active[target], child, now):
             return ACTIVE_INTERVAL
+        if fresh_detection and self._recover_frozen_game(active[target], child, now):
+            return ACTIVE_INTERVAL
         if self.pause_event.is_set():
             self.status("paused", self.pause_reason)
         else:
@@ -423,4 +511,9 @@ class MultiController(Controller):
                         browsers=browser_status,
                         clicks=sum(c.snapshot()['clicks'] for c in self.sessions.values()),
                         capture_ms=snap['capture_ms'], detect_ms=snap['detect_ms'], loop_ms=snap['loop_ms'])
+        if len(windows) > 1:
+            if self.handoff_ready:
+                return ACTIVE_INTERVAL
+            if self.unknown_observations.get(target, 0) > 0:
+                return min(interval, 0.20)
         return interval

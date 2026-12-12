@@ -71,6 +71,53 @@ EVENT_NAMES={'flight_claim_large':'flight_claim','train_close_brave':'train_clos
 EVENT_ACTIONS={'known_'+EVENT_NAMES.get(name,name):EVENT_NAMES.get(name,name)
               for name in SCREENS if name not in {'hiroshi_reward','misae_reward','bus_advance','ninja_running','expression_close'}}
 
+def _build_shifts(name):
+ shifts=(0,-.005,.005,-.01,.01,-.02,.02,-.035,.035)
+ if name in {'flight_claim_large','hiroshi_reward','misae_reward','card_claim_horizontal','wheel_start','expression_close','collection_close_current'}:
+  # Browser/column rounding moves compact controls/headings by 1-3 pixels.
+  shifts=(0,-.001,.001,-.002,.002,-.003,.003)+shifts[1:]
+ if name in {'hiroshi_reward','misae_reward','bus_advance','wheel_start'}:
+  # GetWindowRect includes invisible borders: the real captured height can
+  # differ from the visible screenshot. Keep all artwork checks and cover
+  # the gaps between coarse shifts rather than weakening image matching.
+  shifts=tuple(dict.fromkeys(shifts+tuple(offset/2000
+                for distance in range(1,71) for offset in (-distance,distance))))
+ return shifts
+
+_SHIFTS = {name: _build_shifts(name) for name in SCREENS}
+_SHIFTS_ARR = {name: np.array(vals, dtype=np.float64) for name, vals in _SHIFTS.items()}
+
+# Coarse 8x16 (128-point) NumPy pre-filter indices into the 32x64 reference patch.
+_COARSE_Y = np.array([1, 5, 9, 13, 18, 22, 26, 30], dtype=np.intp)
+_COARSE_X = np.array([1, 5, 9, 13, 17, 21, 25, 29, 34, 38, 42, 46, 50, 54, 58, 62], dtype=np.intp)
+_COARSE_YF = (_COARSE_Y + 0.5) / 32.0
+_COARSE_XF = (_COARSE_X + 0.5) / 64.0
+
+
+def _matching_shifts(image, bounds, rect, shifts, shifts_arr, target_coarse):
+ """Vectorized NumPy 8x16 pre-filter across all shifts at once; preserves exact PIL match."""
+ h, w = image.shape[:2]
+ x1, y1, x2, y2 = rect
+ bx1 = round(bounds.left + x1 * bounds.width)
+ bx2 = round(bounds.left + x2 * bounds.width)
+ if bx1 < 0 or bx2 > w or bx2 <= bx1:
+  return ()
+ by1 = np.rint((y1 + shifts_arr) * h).astype(np.intp)
+ by2 = np.rint((y2 + shifts_arr) * h).astype(np.intp)
+ valid = (by1 >= 0) & (by2 <= h) & (by2 > by1)
+ if not valid.any():
+  return ()
+ valid_idx = np.flatnonzero(valid)
+ v_by1 = by1[valid_idx]
+ v_by2 = by2[valid_idx]
+ ys = np.minimum(v_by1[:, None] + ((v_by2 - v_by1)[:, None] * _COARSE_YF[None, :]).astype(np.intp), (v_by2 - 1)[:, None])
+ xs = np.minimum(bx1 + ((bx2 - bx1) * _COARSE_XF).astype(np.intp), bx2 - 1)
+ samples = image[ys[:, :, None], xs[None, None, :]].astype(np.int16)
+ diffs = np.abs(samples - target_coarse[None, :, :, :]).mean(axis=(1, 2, 3))
+ passed = valid_idx[diffs <= 30.0]
+ return tuple(shifts[i] for i in passed)
+
+
 def patch(image,bounds,rect,shift=0,*,prepared=None):
  h=image.shape[0]
  x1,y1,x2,y2=rect
@@ -87,6 +134,13 @@ def references():
  with np.load(Path(__file__).parent/'assets'/'event-references.npz', allow_pickle=False) as data:
   return {name: tuple(data[name]) for name in SCREENS if name in data}
 
+@lru_cache(maxsize=1)
+def _coarse_references():
+ return {
+  name: tuple(ref[_COARSE_Y[:, None], _COARSE_X[None, :]].astype(np.int16) for ref in refs)
+  for name, refs in references().items()
+ }
+
 class EventDetector(FastDetector):
  def commander_detect(self,img,skip_target_switch=False):
   bounds=self.commander_game_bounds(img)
@@ -94,38 +148,31 @@ class EventDetector(FastDetector):
   # The album hides the persistent edge used by the generic detector. A
   # centered proposal is NOT accepted unless all independent anchors match.
   h,w=img.shape[:2]
-  prepared=Image.fromarray(img)
+  prepared=None
   width=round(h*527/1032)
   if 0<width<w:
    proposed=Bounds(round((w-width)/2),round((w+width)/2))
    if proposed not in candidates:
     candidates.append(proposed)
   artwork_bounds=None
+  coarse_refs=_coarse_references()
+  allowed_names=getattr(self,'event_names',SCREENS)
   for candidate in candidates:
    for name,reference in references().items():
-    if name not in getattr(self,'event_names',SCREENS):
+    if name not in allowed_names:
      continue
     _,source_crop,source_column,anchors,control=SCREENS[name]
     # Game content scales with its column width, not browser toolbar height.
     # Align its bottom edge so Chrome/Brave toolbars do not shift the artwork.
-    ratio=(source_crop[3]-source_crop[1])/(source_column[1]-source_column[0])*candidate.width/img.shape[0]
+    ratio=(source_crop[3]-source_crop[1])/(source_column[1]-source_column[0])*candidate.width/h
     if abs(ratio-1)<.01:
      ratio=1 # Rounded column edges are not a toolbar/layout change.
-    def mapped(rect):
-     x1,y1,x2,y2=rect
-     return x1,1+(y1-1)*ratio,x2,1+(y2-1)*ratio
-    rectangles=tuple(mapped(rect) for rect in (*anchors,control))
-    shifts=(0,-.005,.005,-.01,.01,-.02,.02,-.035,.035)
-    if name in {'flight_claim_large','hiroshi_reward','misae_reward','card_claim_horizontal','wheel_start','expression_close','collection_close_current'}:
-     # Browser/column rounding moves compact controls/headings by 1-3 pixels.
-     shifts=(0,-.001,.001,-.002,.002,-.003,.003)+shifts[1:]
-    if name in {'hiroshi_reward','misae_reward','bus_advance','wheel_start'}:
-     # GetWindowRect includes invisible borders: the real captured height can
-     # differ from the visible screenshot. Keep all artwork checks and cover
-     # the gaps between coarse shifts rather than weakening image matching.
-     shifts=tuple(dict.fromkeys(shifts+tuple(offset/2000
-                   for distance in range(1,71) for offset in (-distance,distance))))
-    for shift in shifts:
+    rectangles=tuple((x1,1+(y1-1)*ratio,x2,1+(y2-1)*ratio) for x1,y1,x2,y2 in (*anchors,control))
+    shifts=_SHIFTS[name]
+    candidate_shifts=_matching_shifts(img,candidate,rectangles[0],shifts,_SHIFTS_ARR[name],coarse_refs[name][0])
+    for shift in candidate_shifts:
+     if prepared is None:
+      prepared=Image.fromarray(img)
      matched=True
      control_shift=shift
      for index,(rect,target) in enumerate(zip(rectangles,reference)):
@@ -149,12 +196,17 @@ class EventDetector(FastDetector):
         if fresh is not None and float(np.abs(fresh-target).mean())<=16:
          control_shift=shift+offset
          break
-      if fresh is None or float(np.abs(fresh-target).mean())>16:
+      # Reward cards ('GET!!' + '獎勵！' headers) can shift slightly in font
+      # smoothing when a browser bookmarks bar shrinks column ratio (~0.90).
+      # Keep the character artwork and dim blank-side backdrop checks strict.
+      threshold = (20 if name in {'hiroshi_reward', 'misae_reward', 'bus_advance'}
+                   and index < len(anchors) else 16)
+      if fresh is None or float(np.abs(fresh-target).mean()) > threshold:
        matched=False
        break
      if not matched:
       continue
-     x1,y1,x2,y2=rectangles[-1];h=img.shape[0]
+     x1,y1,x2,y2=rectangles[-1]
      roi=(round(candidate.left+x1*candidate.width),round((y1+control_shift)*h),
           round(candidate.left+x2*candidate.width),round((y2+control_shift)*h))
      x,y=(roi[0]+roi[2])//2,(roi[1]+roi[3])//2
@@ -172,7 +224,7 @@ class EventDetector(FastDetector):
      if name in {'hiroshi_reward','misae_reward','bus_advance'}:
       # Verify the card above, but dismiss on its dim right-lower backdrop.
       # Never fall back to clicking the card or underlying GO if it is obscured.
-      side=mapped((.84,.73,.88,.75))
+      side=(.84,1+(.73-1)*ratio,.88,1+(.75-1)*ratio)
       fresh=patch(img,candidate,side,control_shift,prepared=prepared)
       if fresh is None or float((fresh.max(axis=2)<155).mean())<.90:
        continue
@@ -191,20 +243,20 @@ class EventDetector(FastDetector):
    self.last_bounds=artwork_bounds
    return Detection('wait',reason='known event artwork visible; control not confirmed')
   if skip_target_switch:
-   return FastDetector.commander_detect(self,img,skip_target_switch=True)
-  return self._fallback_detect(img)
+   return FastDetector.commander_detect(self,img,skip_target_switch=True,bounds=bounds)
+  return self._fallback_detect(img,bounds=bounds)
 
- def _fallback_detect(self,img):
-  return super().commander_detect(img)
+ def _fallback_detect(self,img,bounds=None):
+  return super().commander_detect(img,bounds=bounds)
 
 
 class NinjaDetector(EventDetector):
  """Ninja mode never proposes board, AUTO, purchase or sharing input."""
  ninja_title_observation=True
  event_names={'wheel_start','ninja_running'}
- def _fallback_detect(self,img):
+ def _fallback_detect(self,img,bounds=None):
   # Ninja needs only the existing verified reward layout, not board/ring scans.
-  bounds=self.commander_game_bounds(img)
+  bounds=self.commander_game_bounds(img) if bounds is None else bounds
   self.last_bounds=bounds
   if bounds.width>0:
    h=img.shape[0]

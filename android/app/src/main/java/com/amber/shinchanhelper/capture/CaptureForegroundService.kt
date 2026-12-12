@@ -15,6 +15,7 @@ import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
 import android.util.DisplayMetrics
@@ -26,6 +27,8 @@ class CaptureForegroundService : Service() {
     private var reader: ImageReader? = null
     private var projectionCallback: MediaProjection.Callback? = null
     private var displayListener: DisplayManager.DisplayListener? = null
+    private var captureThread: HandlerThread? = null
+    private var captureHandler: Handler? = null
     private var lastFrameAtMs = 0L
     private var densityDpi = 0
 
@@ -65,7 +68,11 @@ class CaptureForegroundService : Service() {
         val callback = object : MediaProjection.Callback() { override fun onStop() { stopCapture("系統撤銷授權或擷取中斷") } }
         projectionCallback = callback
         mediaProjection.registerCallback(callback, Handler(Looper.getMainLooper()))
-        imageReader.setOnImageAvailableListener(::onImageAvailable, Handler(Looper.getMainLooper()))
+        val thread = HandlerThread("ShinchanCapture").apply { start() }
+        val bgHandler = Handler(thread.looper)
+        captureThread = thread
+        captureHandler = bgHandler
+        imageReader.setOnImageAvailableListener(::onImageAvailable, bgHandler)
         display = mediaProjection.createVirtualDisplay("ShinchanHelperPreview", width, height, metrics.densityDpi,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, imageReader.surface, null, null)
         val manager = getSystemService(DisplayManager::class.java)
@@ -86,15 +93,21 @@ class CaptureForegroundService : Service() {
         val image = source.acquireLatestImage() ?: return
         try {
             val now = android.os.SystemClock.elapsedRealtime()
-            if (now - lastFrameAtMs < 250L) return
+            if (now - lastFrameAtMs < 450L) return
             lastFrameAtMs = now
             val plane = image.planes[0]
             val width = image.width
             val height = image.height
-            val padded = Bitmap.createBitmap(width + (plane.rowStride - plane.pixelStride * width) / plane.pixelStride, height, Bitmap.Config.ARGB_8888)
-            padded.copyPixelsFromBuffer(plane.buffer)
-            val bitmap = Bitmap.createBitmap(padded, 0, 0, width, height)
-            padded.recycle()
+            val rowPadding = plane.rowStride - plane.pixelStride * width
+            val bitmap = if (rowPadding == 0) {
+                Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also {
+                    it.copyPixelsFromBuffer(plane.buffer)
+                }
+            } else {
+                val padded = Bitmap.createBitmap(width + rowPadding / plane.pixelStride, height, Bitmap.Config.ARGB_8888)
+                padded.copyPixelsFromBuffer(plane.buffer)
+                Bitmap.createBitmap(padded, 0, 0, width, height).also { padded.recycle() }
+            }
             CapturePreview.update(bitmap)
         } finally { image.close() }
     }
@@ -109,7 +122,7 @@ class CaptureForegroundService : Service() {
         if (currentReader.width == metrics.widthPixels && currentReader.height == metrics.heightPixels && densityDpi == metrics.densityDpi) return
         runCatching {
             val replacement = createReader(metrics.widthPixels, metrics.heightPixels)
-            replacement.setOnImageAvailableListener(::onImageAvailable, Handler(Looper.getMainLooper()))
+            replacement.setOnImageAvailableListener(::onImageAvailable, captureHandler ?: Handler(Looper.getMainLooper()))
             virtual.resize(metrics.widthPixels, metrics.heightPixels, metrics.densityDpi)
             virtual.setSurface(replacement.surface)
             currentReader.setOnImageAvailableListener(null, null)
@@ -126,6 +139,7 @@ class CaptureForegroundService : Service() {
         display?.release(); display = null
         reader?.setOnImageAvailableListener(null, null)
         reader?.close(); reader = null
+        captureThread?.quitSafely(); captureThread = null; captureHandler = null
         val current = projection
         projection = null
         projectionCallback?.let { current?.unregisterCallback(it) }
@@ -168,6 +182,12 @@ class CaptureForegroundService : Service() {
     }
 }
 
+data class FrameSnapshot(
+    val bitmap: Bitmap,
+    val sequence: Long,
+    val capturedAtMs: Long,
+)
+
 object CapturePreview {
     @Volatile var bitmap: Bitmap? = null
         private set
@@ -176,22 +196,41 @@ object CapturePreview {
     @Volatile var onChanged: (() -> Unit)? = null
     @Volatile var isActive: Boolean = false
         private set
+    @Volatile var frameSequence: Long = 0L
+        private set
+    @Volatile var lastFrameAtMs: Long = 0L
+        private set
 
     fun update(next: Bitmap) {
-        val old = bitmap
-        bitmap = next
-        isActive = true
-        old?.recycle()
+        synchronized(this) {
+            val old = bitmap
+            bitmap = next
+            isActive = true
+            frameSequence += 1L
+            lastFrameAtMs = android.os.SystemClock.elapsedRealtime()
+            old?.recycle()
+        }
         onChanged?.invoke()
     }
 
     fun clear(reason: String) {
-        isActive = false
-        bitmap?.recycle(); bitmap = null
-        status = reason
-        resolution = reason
+        synchronized(this) {
+            isActive = false
+            bitmap?.recycle(); bitmap = null
+            lastFrameAtMs = 0L
+            status = reason
+            resolution = reason
+        }
         onChanged?.invoke()
     }
 
     @Synchronized fun snapshot(): Bitmap? = runCatching { bitmap?.takeUnless { it.isRecycled }?.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
+
+    @Synchronized fun snapshotStamped(maxAgeMs: Long = 1500L): FrameSnapshot? {
+        val current = bitmap?.takeUnless { it.isRecycled } ?: return null
+        val age = android.os.SystemClock.elapsedRealtime() - lastFrameAtMs
+        if (lastFrameAtMs <= 0L || age < 0L || age > maxAgeMs) return null
+        val copy = runCatching { current.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull() ?: return null
+        return FrameSnapshot(copy, frameSequence, lastFrameAtMs)
+    }
 }

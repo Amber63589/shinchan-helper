@@ -4,6 +4,7 @@ No capture, input, networking, or AI calls are made by this module. The legacy
 controller remains the source of unchanged scene and exclusion rules.
 """
 from dataclasses import replace
+import random
 
 import numpy as np
 from PIL import Image
@@ -39,34 +40,48 @@ def _expanded(mask):
     ])
 
 
+_SELF_CLOUD_TITLE_EXPANDED = _expanded(_SELF_CLOUD_TITLE)
+_SELF_CLOUD_TITLE_SUM = int(_SELF_CLOUD_TITLE.sum())
+_EVENT_WORD_MASKS = {
+    name: np.unpackbits(np.frombuffer(bytes.fromhex(raw), dtype=np.uint8)).reshape(20, 64).astype(bool)
+    for name, raw in _EVENT_WORDS.items()
+}
+_EVENT_WORD_EXPANDED = {name: _expanded(mask) for name, mask in _EVENT_WORD_MASKS.items()}
+_EVENT_WORD_SUMS = {name: int(mask.sum()) for name, mask in _EVENT_WORD_MASKS.items()}
+
+
 def _known_word(region, names, wine=False):
     if not region.size:
         return False
     r,g,b=region.astype(np.int16).transpose(2,0,1)
     masks=([(r>55)&(r<140)&(g<90)&(b<110)&(r-g>10)] if wine else
-           [(r>level)&(g>level)&(b>level) for level in (190,220)])
-    def expanded(mask):
-        padded=np.pad(mask,1)
-        return np.logical_or.reduce([padded[y:y+20,x:x+64] for y in range(3) for x in range(3)])
+           [(r>level)&(g>level)&(b>level) for level in (190, 220, 170)])
     for mask in masks:
         yy,xx=np.where(mask)
         if len(xx)<30 or xx.max()-xx.min()<10 or yy.max()-yy.min()<6:
             continue
         mask=mask[yy.min():yy.max()+1,xx.min():xx.max()+1]
         normalized=np.asarray(Image.fromarray(mask).resize((64,20),Image.Resampling.NEAREST))
+        norm_sum = max(1, int(normalized.sum()))
+        norm_expanded = _expanded(normalized)
         for name in names:
-            reference=np.unpackbits(np.frombuffer(bytes.fromhex(_EVENT_WORDS[name]),dtype=np.uint8)).reshape(20,64).astype(bool)
+            reference = _EVENT_WORD_MASKS[name]
+            ref_expanded = _EVENT_WORD_EXPANDED[name]
+            ref_sum = _EVENT_WORD_SUMS[name]
             # One normalized pixel of tolerance accounts for Windows DPI filtering.
             # Require matching strokes in BOTH directions, not mere white density.
-            precision=np.count_nonzero(normalized & expanded(reference))/normalized.sum()
-            recall=np.count_nonzero(reference & expanded(normalized))/reference.sum()
-            if precision>=.92 and recall>=.85:
+            precision = np.count_nonzero(normalized & ref_expanded) / norm_sum
+            recall = np.count_nonzero(reference & norm_expanded) / max(1, ref_sum)
+            if precision >= .92 and recall >= .85:
                 return True
     return False
 
 
 def _components(mask):
     """Four-connected regions summarized by row runs, without per-pixel DFS."""
+    if mask.size == 0 or not mask.any():
+        return ()
+    active_rows = np.flatnonzero(mask.any(axis=1))
     parents = []
     runs = []
     previous = []
@@ -77,9 +92,17 @@ def _components(mask):
             index = parents[index]
         return index
 
-    row_edges = np.diff(np.pad(mask, ((0, 0), (1, 1))), axis=1)
-    for y, row in enumerate(row_edges):
-        transitions = np.flatnonzero(row)
+    w = mask.shape[1]
+    padded = np.zeros((len(active_rows), w + 2), dtype=bool)
+    padded[:, 1:-1] = mask[active_rows]
+    row_edges = padded[:, 1:] != padded[:, :-1]
+    last_y = -2
+    for row_idx, y in enumerate(active_rows):
+        y = int(y)
+        if y != last_y + 1:
+            previous = []
+        last_y = y
+        transitions = np.flatnonzero(row_edges[row_idx])
         current = []
         prior_index = 0
         for start, end in zip(transitions[::2], transitions[1::2]):
@@ -342,8 +365,8 @@ class FastDetector(ShinchanBot):
             highlighted.append(tuple(row_hits))
         return tuple(highlighted)
 
-    def commander_detect(self, img, skip_target_switch=False):
-        bounds = self.commander_game_bounds(img)
+    def commander_detect(self, img, skip_target_switch=False, bounds=None):
+        bounds = self.commander_game_bounds(img) if bounds is None else bounds
         self.last_bounds = bounds
         if bounds.width == 0:
             return Detection("wait", reason="game column edges not confirmed")
@@ -404,8 +427,8 @@ class FastDetector(ShinchanBot):
             cols = np.minimum(((np.arange(128) + .5) * glyphs.shape[1] / 128).astype(int),
                               glyphs.shape[1] - 1)
             normalized = glyphs[rows[:, None], cols[None, :]]
-            precision = np.count_nonzero(normalized & _expanded(_SELF_CLOUD_TITLE)) / max(1, normalized.sum())
-            recall = np.count_nonzero(_SELF_CLOUD_TITLE & _expanded(normalized)) / _SELF_CLOUD_TITLE.sum()
+            precision = np.count_nonzero(normalized & _SELF_CLOUD_TITLE_EXPANDED) / max(1, normalized.sum())
+            recall = np.count_nonzero(_SELF_CLOUD_TITLE & _expanded(normalized)) / _SELF_CLOUD_TITLE_SUM
             if precision >= .94 and recall >= .94:
                 return True
         return False
@@ -573,7 +596,8 @@ class FastDetector(ShinchanBot):
             return tuple(int(v) for v in np.asarray(Image.fromarray(region(.18,.28,.82,.80)).resize((12,16),Image.Resampling.BOX)).ravel())
         # A darkened main-board backdrop must remain outside the central card.
         sides=np.concatenate((region(.025,.25,.14,.78).reshape(-1,3),region(.86,.25,.975,.78).reshape(-1,3)))
-        dim=float((sides.max(axis=1)<155).mean())>.65
+        side_dim_ratio=float((sides.max(axis=1)<155).mean())
+        dim=side_dim_ratio>.65
         x0=int(bounds.left+w*.12);y0=int(h*.20)
         area=self.crop(img,x0,y0,bounds.left+w*.88,h*.82)
         r,g,b=area.astype(np.int16).transpose(2,0,1)
@@ -598,6 +622,35 @@ class FastDetector(ShinchanBot):
                     rois=(('reward_card',left+cw*.18,top+ch*.20,left+cw*.82,top+ch*.90),),
                     reason='known reward/forward title, pink portrait card, white footer and dim backdrop',
                     meta={'popup_signature':signature()})
+
+        # Winter/snowy GET!! reward cards (e.g. winter Misae) share the same
+        # white portrait frame, GET!! top-left badge, brown reward pill and
+        # dimmed backdrop; dismiss safely on the dim lower-right backdrop.
+        snow_blue = (b > 205) & (g > 175) & (r > 130) & (b - r > 35)
+        if dim and snow_blue.mean() > .12:
+            for count, _, _, ax, ay, bx, by in _components(snow_blue):
+                cw, ch = bx - ax + 1, by - ay + 1
+                if not (.52 * w < cw < .72 * w and 1.05 < ch / cw < 1.40 and .15 < count / (cw * ch) < .55):
+                    continue
+                left, top = x0 + ax, y0 + ay
+                if abs(left + cw / 2 - (bounds.left + w / 2)) > w * .05:
+                    continue
+                badge = region(.13, .20, .36, .31).astype(np.int16)
+                pill = region(.30, .61, .70, .71).astype(np.int16)
+                footer_w = self.color_mask(self.crop(img, left, top + ch - cw * .08, left + cw, top + ch + cw * .18), "white").mean()
+                has_get_red = badge.size and float(((badge[:, :, 0] > 170) & (badge[:, :, 1] < 110) & (badge[:, :, 2] < 120)).mean()) > .01
+                has_brown_pill = pill.size and float(((pill[:, :, 0] > 100) & (pill[:, :, 0] < 175) & (pill[:, :, 1] > 85) & (pill[:, :, 1] < 155) & (pill[:, :, 2] > 65) & (pill[:, :, 2] < 135)).mean()) > .20
+                side_reg = region(.84, .73, .88, .75)
+                if has_get_red and has_brown_pill and footer_w > .15 and side_reg.size and float((side_reg.max(axis=2) < 155).mean()) >= .90:
+                    rx1, ry1 = round(bounds.left + w * .84), round(h * .73)
+                    rx2, ry2 = round(bounds.left + w * .88), round(h * .75)
+                    return Detection(
+                        "reward_card_popup", confidence=.97,
+                        actions=(("click", (rx1 + rx2) // 2, (ry1 + ry2) // 2, "reward_card"),),
+                        rois=(("get_dismiss_side", rx1, ry1, rx2, ry2),),
+                        reason="winter portrait GET card, brown reward pill and dim side backdrop",
+                        meta={"popup_signature": signature()},
+                    )
 
         # The expression sheet is lower than the book/profile sheet. Verify its
         # title and paper, then the existing red-X-in-gold-circle geometry.
@@ -664,8 +717,7 @@ class FastDetector(ShinchanBot):
             layout=None
             if .60<relx<.85 and orange>.20 and paper>.35:
                 layout='pair'
-            elif .45<relx<.55 and dim:
-                layout='dimmed_reward'
+            elif .45<relx<.55 and side_dim_ratio>.45:
                 top_is_dark = float((region(.04,.15,.96,.24).max(axis=2)<155).mean())>.70
                 if top_is_dark:
                     flower=region(.08,.34,.92,.79).astype(np.int16)
@@ -673,6 +725,8 @@ class FastDetector(ShinchanBot):
                     yellow=(fr>230)&(fg>210)&(fb<200)
                     if yellow.mean()>.40:
                         layout='single'
+                if layout is None and dim:
+                    layout='dimmed_reward'
                 # Otherwise this is the centered prize over a dimmed game
                 # board, with only the blue 領取 button at the bottom.
             if layout:
@@ -683,8 +737,189 @@ class FastDetector(ShinchanBot):
                     meta={'reward_layout':layout,'popup_signature':signature()})
         return None
 
+    def _firework_challenge(self, img, bounds):
+        """Detect the Fireworks Challenge popup: click blue Continue first, then top-right X."""
+        if bounds.width <= 0:
+            return None
+        h, w = img.shape[:2]
+        # Verify the unique Fireworks Challenge frame: dark night-sky middle,
+        # blue outer panel border, and bottom white mission card.
+        nx1, nx2 = int(bounds.left + bounds.width * .15), int(bounds.left + bounds.width * .85)
+        ny1, ny2 = int(h * .35), int(h * .68)
+        night = img[ny1:ny2, nx1:nx2]
+        if night.size == 0:
+            return None
+        n16 = night.astype(np.int16)
+        dark_night = float(((n16[:, :, 0] < 95) & (n16[:, :, 1] < 105) & (n16[:, :, 2] < 130)).mean())
+        if dark_night < 0.45:
+            return None
+        fx1, fx2 = int(bounds.left + bounds.width * .05), int(bounds.left + bounds.width * .11)
+        fy1, fy2 = int(h * .25), int(h * .85)
+        frame_strip = img[fy1:fy2, fx1:fx2]
+        if frame_strip.size == 0:
+            return None
+        f16 = frame_strip.astype(np.int16)
+        blue_frame = float(((f16[:, :, 2] > 140) & (f16[:, :, 2] - f16[:, :, 0] > 40)).mean())
+        if blue_frame < 0.30:
+            return None
+        wx1, wx2 = int(bounds.left + bounds.width * .15), int(bounds.left + bounds.width * .85)
+        wy1, wy2 = int(h * .72), int(h * .84)
+        white_card = float(self.color_mask(img[wy1:wy2, wx1:wx2], 'white').mean())
+        if white_card < 0.15:
+            return None
+        # Verify top-right circular yellow/red close X (rel_x ~ 0.887, rel_y ~ 0.211).
+        xx1, xx2 = int(bounds.left + bounds.width * .80), int(bounds.left + bounds.width * .96)
+        xy1, xy2 = int(h * .16), int(h * .26)
+        x_region = img[xy1:xy2, xx1:xx2]
+        if x_region.size == 0:
+            return None
+        x_red = self.color_mask(x_region, 'red')
+        ry, rx = np.where(x_red)
+        if len(rx) < 35:
+            return None
+        x16 = x_region.astype(np.int16)
+        warm_ring = float(((x16[:, :, 0] > 200) & (x16[:, :, 1] > 155) & (x16[:, :, 2] < 145)).mean())
+        if warm_ring < 0.12:
+            return None
+        close_x = xx1 + int((rx.min() + rx.max()) / 2)
+        close_y = xy1 + int((ry.min() + ry.max()) / 2)
+        # Check for completed-task bottom pair: left red Abandon + right blue Continue.
+        ly1, ly2 = int(h * .75), int(h * .84)
+        lx1, lx2 = int(bounds.left + bounds.width * .25), int(bounds.left + bounds.width * .49)
+        rx1, rx2 = int(bounds.left + bounds.width * .51), int(bounds.left + bounds.width * .75)
+        left_btn = img[ly1:ly2, lx1:lx2].astype(np.int16)
+        right_btn = img[ly1:ly2, rx1:rx2].astype(np.int16)
+        if left_btn.size and right_btn.size:
+            left_red = float(((left_btn[:, :, 0] > 190) & (left_btn[:, :, 1] < 120) & (left_btn[:, :, 2] < 120)).mean())
+            right_blue_mask = (right_btn[:, :, 0] < 90) & (right_btn[:, :, 1] > 150) & (right_btn[:, :, 2] > 200)
+            right_blue = float(right_blue_mask.mean())
+            if left_red > 0.025 and right_blue > 0.08:
+                by, bx = np.where(right_blue_mask)
+                cx = rx1 + int((bx.min() + bx.max()) / 2)
+                cy = ly1 + int((by.min() + by.max()) / 2)
+                return Detection(
+                    'firework_continue', 0.96,
+                    actions=(('click', cx, cy, 'firework_continue'),),
+                    rois=(('firework_continue', rx1, ly1, rx2, ly2),),
+                    reason='firework challenge task complete: clicking blue continue button',
+                )
+        return Detection(
+            'firework_close', 0.96,
+            actions=(('click', close_x, close_y, 'firework_close'),),
+            rois=(('firework_close', xx1, xy1, xx2, xy2),),
+            reason='firework challenge panel confirmed: clicking top-right close X',
+        )
+
+    def _fruit_event(self, img, bounds):
+        """Detect the Fruit Advance card (dim side dismiss) and Fruit 3-Box picker."""
+        if bounds.width <= 0:
+            return None
+        h = img.shape[0]
+        w = bounds.width
+
+        def region(x1, y1, x2, y2):
+            return self.crop(img, bounds.left + w * x1, h * y1, bounds.left + w * x2, h * y2)
+
+        # 1. Fruit Advance card ("前進！" + apple basket + green >> arrows on dimmed board)
+        sides = np.concatenate((region(.025, .25, .14, .78).reshape(-1, 3),
+                                region(.86, .25, .975, .78).reshape(-1, 3)))
+        if sides.size and float((sides.max(axis=1) < 155).mean()) > .65:
+            hdr = region(.24, .22, .76, .27).astype(np.int16)
+            arr = region(.28, .61, .72, .70).astype(np.int16)
+            mid = region(.32, .34, .68, .58).astype(np.int16)
+            white_zone = region(.25, .58, .75, .71)
+            if hdr.size and arr.size and mid.size and white_zone.size:
+                sky_blue = float(((hdr[:, :, 2] > 205) & (hdr[:, :, 1] > 165) & (hdr[:, :, 0] < 160)).mean())
+                green_arr = float(((arr[:, :, 1] > 175) & (arr[:, :, 1] - arr[:, :, 0] > 25)
+                                   & (arr[:, :, 1] - arr[:, :, 2] > 60)).mean())
+                red_apple = float(((mid[:, :, 0] > 180) & (mid[:, :, 1] < 130) & (mid[:, :, 2] < 130)).mean())
+                card_white = float(self.color_mask(white_zone, "white").mean())
+                if sky_blue > .15 and green_arr > .15 and red_apple > .06 and card_white > .25:
+                    side_reg = region(.84, .73, .88, .75)
+                    if side_reg.size and float((side_reg.max(axis=2) < 155).mean()) >= .90:
+                        rx1 = round(bounds.left + w * .84)
+                        ry1 = round(h * .73)
+                        rx2 = round(bounds.left + w * .88)
+                        ry2 = round(h * .75)
+                        cx, cy = (rx1 + rx2) // 2, (ry1 + ry2) // 2
+                        return Detection(
+                            "reward_card_popup", 0.97,
+                            actions=(("click", cx, cy, "reward_card"),),
+                            rois=(("get_dismiss_side", rx1, ry1, rx2, ry2),),
+                            reason="fruit advance card matched; dim side dismiss area verified",
+                        )
+
+        # 2. Fruit 3-Box picker ("來培育水果囉！" + "選擇1個箱子" + 3 apple boxes)
+        banner = region(.22, .05, .78, .14).astype(np.int16)
+        grass = region(.10, .85, .90, .95).astype(np.int16)
+        x1_bar = region(.65, .87, .92, .95).astype(np.int16)
+        if banner.size and grass.size and x1_bar.size:
+            banner_green = float(((banner[:, :, 1] > 165) & (banner[:, :, 1] - banner[:, :, 0] > 20)).mean())
+            green_grass = float(((grass[:, :, 1] > 140) & (grass[:, :, 1] - grass[:, :, 0] > 15)
+                                 & (grass[:, :, 1] - grass[:, :, 2] > 45)).mean())
+            orange_x1 = float(((x1_bar[:, :, 0] > 210) & (x1_bar[:, :, 1] > 120)
+                               & (x1_bar[:, :, 1] < 195) & (x1_bar[:, :, 2] < 80)).mean())
+            if banner_green > .10 and green_grass > .12 and orange_x1 > .04:
+                pill = region(.33, .62, .67, .68).astype(np.int16)
+                brown_pill = (float(((pill[:, :, 0] > 90) & (pill[:, :, 0] < 165)
+                                     & (pill[:, :, 1] > 55) & (pill[:, :, 1] < 120)
+                                     & (pill[:, :, 2] < 90)).mean())
+                              if pill.size else 0.0)
+                if brown_pill > .05:
+                    box_slots = ((.08, .34), (.37, .63), (.66, .92))
+                    boxes = []
+                    for bx1, bx2 in box_slots:
+                        sub = region(bx1, .71, bx2, .85).astype(np.int16)
+                        if not sub.size:
+                            break
+                        tan_box = float(((sub[:, :, 0] > 185) & (sub[:, :, 1] > 155)
+                                         & (sub[:, :, 2] > 105) & (sub[:, :, 0] - sub[:, :, 2] > 25)).mean())
+                        apple_red = float(((sub[:, :, 0] > 185) & (sub[:, :, 1] < 110)
+                                           & (sub[:, :, 2] < 100)).mean())
+                        if tan_box > .35 and apple_red > .015:
+                            px1 = round(bounds.left + w * bx1)
+                            py1 = round(h * .71)
+                            px2 = round(bounds.left + w * bx2)
+                            py2 = round(h * .85)
+                            boxes.append(((px1 + px2) // 2, (py1 + py2) // 2, px1, py1, px2, py2))
+                    if len(boxes) == 3:
+                        choice = getattr(self, "_fruit_box_choice", None)
+                        if choice is None or not (0 <= choice < 3):
+                            choice = random.randrange(3)
+                            self._fruit_box_choice = choice
+                        cx, cy, px1, py1, px2, py2 = boxes[choice]
+                        return Detection(
+                            "fruit_box", 0.96,
+                            actions=(("click", cx, cy, "fruit_box"),),
+                            rois=(("fruit_box", px1, py1, px2, py2),),
+                            reason="fruit 3-box picker confirmed; selecting random apple box",
+                            meta={"boxes": tuple((b[0], b[1]) for b in boxes)},
+                        )
+        return None
+
+    def _is_fruit_board_transition(self, img, bounds):
+        """Detect the fruit mini-board while walking before the 3 boxes appear."""
+        if bounds.width <= 0:
+            return False
+        h = img.shape[0]
+        w = bounds.width
+        banner = self.crop(img, bounds.left + w * .22, h * .05, bounds.left + w * .78, h * .14).astype(np.int16)
+        grass = self.crop(img, bounds.left + w * .10, h * .85, bounds.left + w * .90, h * .95).astype(np.int16)
+        x1_bar = self.crop(img, bounds.left + w * .65, h * .87, bounds.left + w * .92, h * .95).astype(np.int16)
+        if not (banner.size and grass.size and x1_bar.size):
+            return False
+        banner_green = float(((banner[:, :, 1] > 165) & (banner[:, :, 1] - banner[:, :, 0] > 20)).mean())
+        green_grass = float(((grass[:, :, 1] > 140) & (grass[:, :, 1] - grass[:, :, 0] > 15)
+                             & (grass[:, :, 1] - grass[:, :, 2] > 45)).mean())
+        orange_x1 = float(((x1_bar[:, :, 0] > 210) & (x1_bar[:, :, 1] > 120)
+                           & (x1_bar[:, :, 1] < 195) & (x1_bar[:, :, 2] < 80)).mean())
+        return banner_green > .10 and green_grass > .12 and orange_x1 > .04
+
     def _detect_at_bounds(self, img, bounds, skip_target_switch=False):
-        if not skip_target_switch and self._is_self_cloud_board(img, bounds):
+        self._last_self_cloud_board = None
+        if not skip_target_switch:
+            self._last_self_cloud_board = self._is_self_cloud_board(img, bounds)
+        if not skip_target_switch and self._last_self_cloud_board:
             h = img.shape[0]
             middle_white = self.commander_ratio(img, bounds, (.04, .20, .96, .55), 'white')
             right_list_blue = self.commander_ratio(img, bounds, (.75, .42, .95, .86), 'bluebutton')
@@ -744,6 +979,16 @@ class FastDetector(ShinchanBot):
             popup = self.event_popup(img, bounds, bottom_center=True)
         if popup is not None:
             return popup
+        firework = self._firework_challenge(img, bounds)
+        if firework is not None:
+            self._fruit_box_choice = None
+            return firework
+        fruit = self._fruit_event(img, bounds)
+        if fruit is not None:
+            if fruit.state != "fruit_box":
+                self._fruit_box_choice = None
+            return fruit
+        self._fruit_box_choice = None
         profile_hint = (
             self.commander_ratio(img, bounds, (0.06, 0.20, 0.94, 0.54), "beige") > 0.45
             and self.commander_ratio(img, bounds, (0.35, 0.88, 0.65, 0.995), "dark") > 0.45
@@ -793,12 +1038,12 @@ class FastDetector(ShinchanBot):
                 # Keep ALL visible rings here: filtered actions are not disappearance evidence.
                 meta={"ring_geometry": True, "rings": tuple((r["x"], r["y"]) for r in rings)},
             )
-        special = self._special_center_control(img, bounds)
-        if special is not None:
-            return special
         main_go = self._main_go_control(img, bounds)
         if main_go is not None:
             return main_go
+        special = self._special_center_control(img, bounds)
+        if special is not None:
+            return special
         if self._blind_scene(img, bounds):
             progress = self._blind_box_progress(img, bounds)
             completed_rows = tuple(index for index, row in enumerate(progress) if all(row))
@@ -819,6 +1064,8 @@ class FastDetector(ShinchanBot):
                 # of the single action offered to the controller.
                 meta={"boxes": tuple((box[1], box[2]) for box in boxes), "highlighted_cells": progress},
             )
+        if self._is_fruit_board_transition(img, bounds):
+            return Detection("wait", reason="fruit board transition; waiting for 3 boxes")
         self._active_frame = img
         try:
             detection = super().commander_detect(img)

@@ -1,0 +1,884 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>小新小幫手 v0.1.59</title>
+  <link rel="icon" href="/assets/shinchan_helper.ico" />
+  <style>
+    :root {
+      --cream: #FFF4DC;
+      --paper: #FFFDF8;
+      --mint: #A3E4B5;
+      --mint-deep: #2E9E5B;
+      --mint-soft: #E9FAEE;
+      --gold: #F9C74F;
+      --gold-hover: #FFD972;
+      --gold-press: #E8B236;
+      --gold-soft: #FFF5D6;
+      --pink: #F78FB3;
+      --pink-hover: #FFA8C7;
+      --pink-press: #E2739A;
+      --pink-soft: #FFEAF2;
+      --blue-soft: #E8F4FF;
+      --ink: #2F353B;
+      --muted: #6C737B;
+      --spring: cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      user-select: none;
+    }
+
+    html, body {
+      height: 100%;
+      background: var(--cream);
+      color: var(--ink);
+      font-family: "Microsoft JhengHei UI", "PingFang TC", "Noto Sans TC", system-ui, -apple-system, sans-serif;
+      -webkit-font-smoothing: antialiased;
+      overflow-x: hidden;
+    }
+
+    .app-shell {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 16px 20px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      height: 100vh;
+      min-height: 680px;
+    }
+
+    /* Header Banner */
+    .header-bar {
+      position: relative;
+      background: linear-gradient(135deg, #A3E4B5 0%, #BCEFD0 100%);
+      border: 2.5px solid var(--ink);
+      border-radius: 20px;
+      box-shadow: 5px 5px 0px var(--ink);
+      padding: 14px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      overflow: hidden;
+    }
+
+    .header-left {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      z-index: 1;
+    }
+
+    .brand-icon {
+      width: 52px;
+      height: 52px;
+      border-radius: 14px;
+      background: var(--cream);
+      border: 2.5px solid var(--ink);
+      box-shadow: 3px 3px 0px var(--ink);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      transition: transform 0.28s var(--spring);
+    }
+
+    .brand-icon.nod {
+      transform: translateY(-4px) rotate(-4deg) scale(1.06);
+    }
+
+    .brand-icon img {
+      width: 40px;
+      height: 40px;
+      object-fit: contain;
+    }
+
+    .brand-title-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .brand-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .brand-title {
+      font-size: 21px;
+      font-weight: 900;
+      letter-spacing: 0.5px;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 10px;
+      border-radius: 999px;
+      border: 2px solid var(--ink);
+      font-size: 12px;
+      font-weight: 800;
+      line-height: 1.4;
+    }
+
+    .pill-pink { background: var(--pink); }
+    .pill-cream { background: var(--cream); }
+    .pill-mint { background: var(--mint-soft); }
+    .pill-gold { background: var(--gold-soft); }
+
+    .header-sub {
+      font-size: 12px;
+      font-weight: 700;
+      color: #3B4942;
+    }
+
+    .confetti {
+      position: absolute;
+      pointer-events: none;
+      opacity: 0.92;
+    }
+
+    /* Main 2-Column Grid */
+    .main-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+      flex: 0 0 auto;
+      align-items: stretch;
+    }
+
+    @media (max-width: 820px) {
+      .main-grid { grid-template-columns: 1fr; }
+    }
+
+    .col {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    /* Cards */
+    .card {
+      background: var(--paper);
+      border: 2.5px solid var(--ink);
+      border-radius: 18px;
+      box-shadow: 4px 4px 0px var(--ink);
+      padding: 16px 18px;
+      transition: border-color 0.2s ease, box-shadow 0.2s ease;
+    }
+
+    .card.flash-mint {
+      border-color: var(--mint-deep);
+      box-shadow: 4px 4px 0px var(--mint-deep);
+    }
+
+    .card.flash-gold {
+      border-color: #D99B16;
+      box-shadow: 4px 4px 0px #D99B16;
+    }
+
+    .card.flash-pink {
+      border-color: #D9436B;
+      box-shadow: 4px 4px 0px #D9436B;
+    }
+
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+
+    .card-label {
+      font-size: 13px;
+      font-weight: 800;
+      color: var(--muted);
+    }
+
+    .card-title {
+      font-size: 16px;
+      font-weight: 900;
+    }
+
+    /* Toast Capsule */
+    .toast-pill {
+      opacity: 0;
+      transform: translateY(-4px) scale(0.94);
+      transition: opacity 0.2s var(--spring), transform 0.24s var(--spring);
+      pointer-events: none;
+    }
+
+    .toast-pill.show {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+    }
+
+    /* Status Area */
+    .status-main {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin: 4px 0 8px;
+    }
+
+    .status-dot {
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      border: 2.5px solid var(--ink);
+      background: #9CA3AF;
+      flex-shrink: 0;
+      transition: background 0.25s ease, transform 0.25s ease;
+    }
+
+    .status-dot.running {
+      background: #2E9E5B;
+      animation: breathe 1.4s infinite ease-in-out;
+    }
+
+    .status-dot.paused { background: var(--gold); }
+    .status-dot.error { background: #D9436B; }
+    .status-dot.stopping { background: #E09132; }
+
+    @keyframes breathe {
+      0%, 100% { transform: scale(1); box-shadow: 0 0 0 0 rgba(46, 158, 91, 0.45); }
+      50% { transform: scale(1.16); box-shadow: 0 0 0 7px rgba(46, 158, 91, 0); }
+    }
+
+    .status-text {
+      font-size: 24px;
+      font-weight: 900;
+      letter-spacing: 0.3px;
+    }
+
+    .status-detail {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--muted);
+      line-height: 1.5;
+      min-height: 20px;
+    }
+
+    /* Stats Tiles */
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 10px;
+    }
+
+    .stat-tile {
+      border: 2px solid var(--ink);
+      border-radius: 14px;
+      box-shadow: 2.5px 2.5px 0px var(--ink);
+      padding: 10px 8px;
+      text-align: center;
+      transition: transform 0.18s var(--spring);
+    }
+
+    .stat-tile:hover { transform: translateY(-2px); }
+    .stat-tile.mint { background: var(--mint-soft); }
+    .stat-tile.gold { background: var(--gold-soft); }
+    .stat-tile.pink { background: var(--pink-soft); }
+
+    .stat-name {
+      font-size: 11.5px;
+      font-weight: 800;
+      color: var(--muted);
+    }
+
+    .stat-val {
+      font-size: 18px;
+      font-weight: 900;
+      font-variant-numeric: tabular-nums;
+      margin-top: 4px;
+    }
+
+    /* Tactile 60fps Buttons */
+    .btn-row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+    }
+
+    .neo-btn {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      border: 2.5px solid var(--ink);
+      border-radius: 15px;
+      box-shadow: 4px 4px 0px var(--ink);
+      font-family: inherit;
+      font-weight: 900;
+      color: var(--ink);
+      cursor: pointer;
+      transition:
+        transform 0.12s var(--spring),
+        box-shadow 0.12s var(--spring),
+        background-color 0.14s ease,
+        opacity 0.18s ease;
+      will-change: transform, box-shadow;
+    }
+
+    .neo-btn:hover:not(:disabled) {
+      transform: translate(-1.5px, -1.5px);
+      box-shadow: 5.5px 5.5px 0px var(--ink);
+    }
+
+    .neo-btn:active:not(:disabled),
+    .neo-btn.pressed:not(:disabled) {
+      transform: translate(3px, 3px);
+      box-shadow: 1px 1px 0px var(--ink);
+    }
+
+    .neo-btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+      box-shadow: 1.5px 1.5px 0px var(--ink);
+      transform: translate(1.5px, 1.5px);
+    }
+
+    .btn-start {
+      background: var(--gold);
+      padding: 15px 16px;
+      font-size: 18px;
+    }
+    .btn-start:hover:not(:disabled) { background: var(--gold-hover); }
+    .btn-start:active:not(:disabled) { background: var(--gold-press); }
+
+    .btn-stop {
+      background: var(--pink);
+      padding: 15px 16px;
+      font-size: 18px;
+    }
+    .btn-stop:hover:not(:disabled) { background: var(--pink-hover); }
+    .btn-stop:active:not(:disabled) { background: var(--pink-press); }
+
+    .btn-pause {
+      width: 100%;
+      background: var(--paper);
+      padding: 11px 16px;
+      font-size: 14px;
+    }
+    .btn-pause:hover:not(:disabled) { background: var(--mint-soft); }
+    .btn-pause:active:not(:disabled) { background: var(--mint); }
+
+    .btn-icon-badge {
+      width: 26px;
+      height: 26px;
+      border-radius: 50%;
+      background: var(--paper);
+      border: 2px solid var(--ink);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 12px;
+      line-height: 1;
+    }
+
+    .hotkey-hint {
+      text-align: center;
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--muted);
+    }
+
+    .kbd {
+      display: inline-block;
+      padding: 1px 6px;
+      border-radius: 6px;
+      background: var(--paper);
+      border: 1.5px solid var(--ink);
+      color: var(--ink);
+      font-family: Consolas, monospace;
+      font-size: 11px;
+      font-weight: 800;
+    }
+
+    /* Browser Rows */
+    .browser-list {
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      margin-top: 10px;
+    }
+
+    .browser-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 13px;
+      border: 2px solid var(--ink);
+      border-radius: 13px;
+      box-shadow: 2.5px 2.5px 0px var(--ink);
+      background: #FFF9EB;
+      transition: background-color 0.22s ease, transform 0.16s var(--spring);
+    }
+
+    .browser-row:hover { transform: translateX(2px); }
+    .browser-row.state-active { background: var(--mint-soft); }
+    .browser-row.state-wait { background: var(--gold-soft); }
+    .browser-row.state-error { background: var(--pink-soft); }
+
+    .browser-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .browser-left svg {
+      width: 24px;
+      height: 24px;
+      flex-shrink: 0;
+    }
+
+    .browser-name {
+      font-size: 14px;
+      font-weight: 900;
+      width: 66px;
+      flex-shrink: 0;
+    }
+
+    .browser-state {
+      font-size: 12px;
+      font-weight: 800;
+      padding: 2px 9px;
+      border-radius: 999px;
+      border: 1.5px solid var(--ink);
+      background: var(--paper);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 185px;
+    }
+
+    .browser-count {
+      font-size: 14px;
+      font-weight: 900;
+      font-variant-numeric: tabular-nums;
+      flex-shrink: 0;
+    }
+
+    /* Performance Strip */
+    .perf-divider {
+      border: 0;
+      border-top: 2px dashed #D8D0C0;
+      margin: 14px 0 10px;
+    }
+
+    .perf-strip {
+      background: var(--gold-soft);
+      border: 2px solid var(--ink);
+      border-radius: 12px;
+      padding: 10px 14px;
+      font-size: 13px;
+      font-weight: 800;
+      font-variant-numeric: tabular-nums;
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    /* Bottom Log Card */
+    .log-card {
+      background: var(--paper);
+      border: 2.5px solid var(--ink);
+      border-radius: 18px;
+      box-shadow: 4px 4px 0px var(--ink);
+      overflow: hidden;
+      flex: 1 1 auto;
+      min-height: 130px;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .log-head {
+      padding: 10px 16px;
+      border-bottom: 2px solid var(--ink);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-shrink: 0;
+    }
+
+    .log-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .mini-btn {
+      padding: 4px 11px;
+      border-radius: 9px;
+      border: 2px solid var(--ink);
+      background: var(--mint-soft);
+      color: var(--ink);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 800;
+      cursor: pointer;
+      transition: transform 0.1s var(--spring), background-color 0.12s ease;
+    }
+
+    .mini-btn:hover { background: var(--mint); transform: translateY(-1px); }
+    .mini-btn:active { transform: translateY(1px); }
+    .mini-btn.ghost { background: var(--paper); }
+
+    .log-body {
+      background: #FFFBF0;
+      padding: 10px 16px;
+      font-family: Consolas, "Microsoft JhengHei UI", monospace;
+      font-size: 12.5px;
+      line-height: 1.65;
+      flex: 1 1 auto;
+      overflow-y: auto;
+      user-select: text;
+    }
+
+    .log-empty { color: var(--muted); }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+
+    <!-- Header -->
+    <header class="header-bar">
+      <div class="header-left">
+        <div id="brand-icon" class="brand-icon">
+          <img src="/assets/app_icon_transparent_1024.png" alt="小新小幫手" />
+        </div>
+        <div class="brand-row">
+          <span class="brand-title">小新小幫手</span>
+          <span class="pill pill-pink">v0.1.59</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- Main 2 Columns -->
+    <div class="main-grid">
+
+      <!-- Left Column -->
+      <div class="col">
+        <section id="status-card" class="card">
+          <div class="card-head">
+            <span class="card-label">目前狀態</span>
+            <span id="toast-pill" class="pill pill-mint toast-pill">已送出指令</span>
+          </div>
+          <div class="status-main">
+            <span id="status-dot" class="status-dot"></span>
+            <span id="status-text" class="status-text">已停止</span>
+          </div>
+          <p id="detail-text" class="status-detail">先開啟遊戲，按開始後 3 秒內切回遊戲視窗。</p>
+        </section>
+
+        <section class="card">
+          <div class="card-head" style="margin-bottom: 12px;">
+            <span class="card-title">執行概況</span>
+          </div>
+          <div class="stats-grid">
+            <div class="stat-tile mint">
+              <div class="stat-name">運行時間</div>
+              <div id="stat-elapsed" class="stat-val">00:00:00</div>
+            </div>
+            <div class="stat-tile gold">
+              <div class="stat-name">本次操作</div>
+              <div id="stat-clicks" class="stat-val">0 次</div>
+            </div>
+            <div class="stat-tile pink">
+              <div class="stat-name">運作瀏覽器</div>
+              <div id="stat-browsers" class="stat-val">0 / 4</div>
+            </div>
+          </div>
+        </section>
+
+        <div class="col" style="gap: 8px;">
+          <div class="btn-row">
+            <button id="btn-start" class="neo-btn btn-start" onclick="doStart()">
+              <span class="btn-icon-badge">▶</span>
+              <span>開始</span>
+            </button>
+            <button id="btn-stop" class="neo-btn btn-stop" onclick="doStop()" disabled>
+              <span class="btn-icon-badge">■</span>
+              <span id="btn-stop-text">停止</span>
+            </button>
+          </div>
+          <div class="hotkey-hint">
+            按 <span class="kbd">ESC</span> 全部停止
+          </div>
+        </div>
+      </div>
+
+      <!-- Right Column -->
+      <section class="card" style="display:flex; flex-direction:column; justify-content:space-between;">
+        <div>
+          <div class="card-title">瀏覽器執行次數</div>
+          <div style="font-size:12px; color:var(--muted); margin-top:2px; font-weight:600;">
+            執行狀態與操作數來自即時控制器快照
+          </div>
+          <div id="browser-list" class="browser-list"></div>
+        </div>
+
+        <div>
+          <hr class="perf-divider" />
+          <div style="font-size:13px; font-weight:900; margin-bottom:8px;">即時效能</div>
+          <div class="perf-strip">
+            <span>點擊 <strong id="perf-clicks">0</strong> 次</span>
+            <span>擷取 <strong id="perf-cap">—</strong> ms</span>
+            <span>辨識 <strong id="perf-det">—</strong> ms</span>
+            <span>每輪 <strong id="perf-loop">—</strong> ms</span>
+          </div>
+        </div>
+      </section>
+
+    </div>
+
+    <!-- Bottom Log -->
+    <section class="log-card">
+      <div class="log-head">
+        <span style="font-size:14px; font-weight:900;">執行紀錄</span>
+        <div class="log-actions">
+          <button class="mini-btn" onclick="doOpenLogs()">開啟紀錄資料夾</button>
+        </div>
+      </div>
+      <div id="log-body" class="log-body">
+        <div class="log-empty">尚無執行紀錄；開始自動玩後會顯示控制器實際紀錄。</div>
+      </div>
+    </section>
+
+  </div>
+
+  <script>
+    const TOKEN = window.__SHINCHAN_TOKEN__ || "";
+    const BROWSER_ORDER = [
+      { key: "chrome.exe", name: "Chrome", color: "#A3E4B5" },
+      { key: "brave.exe", name: "Brave", color: "#F9C74F" },
+      { key: "firefox.exe", name: "Firefox", color: "#F78FB3" },
+      { key: "msedge.exe", name: "Edge", color: "#AEE2FF" },
+    ];
+
+    function browserBadgeSvg(color) {
+      return `<svg viewBox="0 0 64 64" aria-hidden="true">
+        <rect x="5" y="7" width="54" height="50" rx="10" fill="${color}" stroke="#2F353B" stroke-width="4"/>
+        <line x1="6" y1="22" x2="58" y2="22" stroke="#2F353B" stroke-width="3.5"/>
+        <circle cx="15" cy="14.5" r="2.4" fill="#FFFDF8" stroke="#2F353B" stroke-width="1.6"/>
+        <circle cx="23" cy="14.5" r="2.4" fill="#FFFDF8" stroke="#2F353B" stroke-width="1.6"/>
+        <circle cx="31" cy="14.5" r="2.4" fill="#FFFDF8" stroke="#2F353B" stroke-width="1.6"/>
+        <circle cx="32" cy="39" r="9" fill="#FFFDF8" stroke="#2F353B" stroke-width="3.5"/>
+      </svg>`;
+    }
+
+    let toastTimer = null;
+    let flashTimer = null;
+    let lastLogKey = "";
+    let logExpanded = false;
+    let lastState = null;
+    let pollFailures = 0;
+    let actionInFlight = false;
+
+    function api(path, method = "GET") {
+      return fetch(path, {
+        method,
+        headers: { "X-Session-Token": TOKEN },
+        cache: "no-store",
+      }).then(r => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json();
+      });
+    }
+
+    function showToast(text, kind = "mint") {
+      const pill = document.getElementById("toast-pill");
+      const card = document.getElementById("status-card");
+      const icon = document.getElementById("brand-icon");
+
+      pill.className = `pill pill-${kind} toast-pill show`;
+      pill.textContent = text;
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => pill.classList.remove("show"), 1600);
+
+      card.classList.remove("flash-mint", "flash-gold", "flash-pink");
+      void card.offsetWidth;
+      card.classList.add(`flash-${kind}`);
+      clearTimeout(flashTimer);
+      flashTimer = setTimeout(() => card.classList.remove("flash-mint", "flash-gold", "flash-pink"), 280);
+
+      icon.classList.add("nod");
+      setTimeout(() => icon.classList.remove("nod"), 240);
+    }
+
+    async function doStart() {
+      if (actionInFlight) return;
+      actionInFlight = true;
+      try {
+        const res = await api("/api/start", "POST");
+        if (res && res.ok === false) {
+          showToast(res.reason === "stopping" ? "正在停止中，請稍候再按開始" : "控制器忙碌中，請稍候", "gold");
+        } else {
+          showToast("已送出開始指令", "mint");
+        }
+      } catch (_e) {
+        showToast("與背景程式連線中斷，請重開小新小幫手", "pink");
+      } finally {
+        actionInFlight = false;
+        pollState();
+      }
+    }
+
+    async function doStop(viaHotkey = false) {
+      if (actionInFlight) return;
+      actionInFlight = true;
+      try {
+        await api("/api/stop", "POST");
+        showToast(viaHotkey ? "已按 ESC 停止" : "已送出停止指令", "pink");
+      } catch (_e) {
+        showToast("與背景程式連線中斷，請重開小新小幫手", "pink");
+      } finally {
+        actionInFlight = false;
+        pollState();
+      }
+    }
+
+    async function doPause(viaHotkey = false) {
+      const res = await api("/api/pause", "POST");
+      if (res && res.paused === true) {
+        showToast(viaHotkey ? "已按 F8 暫停" : "已暫停控制", "gold");
+      } else if (res && res.paused === false) {
+        showToast("已恢復運作", "mint");
+      }
+      pollState();
+    }
+
+    async function doOpenLogs() {
+      showToast("開啟紀錄資料夾", "mint");
+      await api("/api/open-logs", "POST");
+    }
+
+    function toggleLog() {
+      logExpanded = !logExpanded;
+      document.getElementById("log-body").classList.toggle("expanded", logExpanded);
+      document.getElementById("btn-log-toggle").textContent = logExpanded ? "收合紀錄 ⌃" : "展開紀錄 ⌄";
+    }
+
+    function initBrowserRows() {
+      const list = document.getElementById("browser-list");
+      list.innerHTML = BROWSER_ORDER.map(b => `
+        <div id="row-${b.key}" class="browser-row">
+          <div class="browser-left">
+            ${browserBadgeSvg(b.color)}
+            <span class="browser-name">${b.name}</span>
+            <span id="bstate-${b.key}" class="browser-state">尚未開始</span>
+          </div>
+          <span id="bcount-${b.key}" class="browser-count">0 次</span>
+        </div>
+      `).join("");
+    }
+
+    function applyState(data) {
+      if (!data) return;
+      lastState = data;
+
+      document.getElementById("status-text").textContent = data.state_label || "已停止";
+      document.getElementById("detail-text").textContent = data.detail || "";
+
+      const dot = document.getElementById("status-dot");
+      dot.className = "status-dot";
+      if (data.raw_state === "error") dot.classList.add("error");
+      else if (data.paused || data.raw_state === "paused") dot.classList.add("paused");
+      else if (data.stopping) dot.classList.add("stopping");
+      else if (data.run_active) dot.classList.add("running");
+
+      document.getElementById("stat-elapsed").textContent = data.elapsed || "00:00:00";
+      document.getElementById("stat-clicks").textContent = `${data.clicks ?? 0} 次`;
+      document.getElementById("stat-browsers").textContent = `${data.active_browsers ?? 0} / ${BROWSER_ORDER.length}`;
+
+      document.getElementById("perf-clicks").textContent = data.clicks ?? 0;
+      document.getElementById("perf-cap").textContent = data.capture_ms || "—";
+      document.getElementById("perf-det").textContent = data.detect_ms || "—";
+      document.getElementById("perf-loop").textContent = data.loop_ms || "—";
+
+      const btnStart = document.getElementById("btn-start");
+      const btnStop = document.getElementById("btn-stop");
+
+      btnStart.disabled = (data.run_active && !data.paused) || data.stopping;
+      btnStop.disabled = !data.run_active || data.stopping;
+      document.getElementById("btn-stop-text").textContent = data.stopping ? "正在停止…" : "停止";
+
+      const bmap = data.browsers || {};
+      for (const b of BROWSER_ORDER) {
+        const info = bmap[b.key] || { label: "尚未開始", clicks: 0, tone: "idle" };
+        const row = document.getElementById(`row-${b.key}`);
+        row.className = "browser-row";
+        if (info.tone === "active") row.classList.add("state-active");
+        else if (info.tone === "wait") row.classList.add("state-wait");
+        else if (info.tone === "error") row.classList.add("state-error");
+        document.getElementById(`bstate-${b.key}`).textContent = info.label;
+        document.getElementById(`bcount-${b.key}`).textContent = `${info.clicks} 次`;
+      }
+
+      const logs = data.logs || [];
+      const logKey = logs.join("\n");
+      if (logKey !== lastLogKey) {
+        lastLogKey = logKey;
+        const box = document.getElementById("log-body");
+        if (!logs.length) {
+          box.innerHTML = `<div class="log-empty">尚無執行紀錄；開始自動玩後會顯示控制器實際紀錄。</div>`;
+        } else {
+          box.innerHTML = logs.map(line => `<div>${line.replace(/</g, "&lt;")}</div>`).join("");
+        }
+      }
+    }
+
+    async function pollState() {
+      try {
+        const data = await api("/api/state");
+        pollFailures = 0;
+        applyState(data);
+      } catch (_e) {
+        pollFailures += 1;
+        if (pollFailures >= 4) {
+          document.getElementById("status-text").textContent = "連線已中斷";
+          document.getElementById("detail-text").textContent = "背景控制器已結束，請關閉視窗並重新開啟「小新小幫手」。";
+          const dot = document.getElementById("status-dot");
+          dot.className = "status-dot error";
+          document.getElementById("btn-start").disabled = true;
+          document.getElementById("btn-stop").disabled = true;
+        }
+      }
+    }
+
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        if (lastState && lastState.run_active) doStop(true);
+      }
+    });
+
+    window.addEventListener("beforeunload", () => {
+      try {
+        navigator.sendBeacon(`/api/close?token=${encodeURIComponent(TOKEN)}`);
+      } catch (_e) {}
+    });
+
+    initBrowserRows();
+    pollState();
+    setInterval(pollState, 250);
+    setInterval(() => {
+      fetch(`/api/ping?token=${encodeURIComponent(TOKEN)}`, { method: "POST" }).catch(() => {});
+    }, 2000);
+  </script>
+</body>
+</html>

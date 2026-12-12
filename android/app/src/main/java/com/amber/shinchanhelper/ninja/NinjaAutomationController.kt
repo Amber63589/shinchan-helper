@@ -19,19 +19,23 @@ class NinjaAutomationController(context: Context, private val record: (String) -
     var paused = false; private set
     var lastDetection = "尚未辨識"
     var lastScene = NinjaScene.UNKNOWN
+    private var nonBrowserTicks = 0
+    private var disconnectedTicks = 0
 
     fun start(): String {
-        val foreground = GestureService.currentPackage
+        val foreground = GestureService.instance?.resolveForegroundPackage() ?: GestureService.currentPackage
         if (!CapturePreview.isActive) return "未啟動：請先授權並開始畫面擷取"
-        if (GestureService.instance == null) return "未啟動：AccessibilityService 尚未連線"
+        if (GestureService.instance == null) return "未啟動：無障礙服務尚未連線"
         val knownBrowser = listOf("Chrome", "Microsoft Edge").map { browsers.browserInfo(it) }
             .filter { it.installed }.map { it.packageName }
-        if (foreground !in knownBrowser || !session.bind(foreground)) return "未啟動：目前前景不是已安裝的 Chrome 或 Edge"
+        if (foreground !in knownBrowser || !session.bind(foreground)) return "未啟動：請先切到 Chrome 或 Edge 遊戲畫面再按開始"
         flow.reset()
+        nonBrowserTicks = 0
+        disconnectedTicks = 0
         GestureService.authorizeAutomation(true)
         running = true; paused = false
-        record("使用者啟動 Ninja；已綁定前景瀏覽器 $foreground")
-        return "Ninja 已啟動；只會操作辨識白名單內的開始／領取按鈕"
+        record("使用者啟動 Ninja 監看；已綁定前景瀏覽器 $foreground")
+        return "Ninja 監看中：等待忍者活動開始／領取畫面"
     }
 
     fun pause(): String {
@@ -43,37 +47,62 @@ class NinjaAutomationController(context: Context, private val record: (String) -
 
     fun resume(): String {
         if (!running) return "Ninja 尚未啟動"
-        val foreground = GestureService.currentPackage
+        val foreground = GestureService.instance?.resolveForegroundPackage() ?: GestureService.currentPackage
         if (!CapturePreview.isActive || GestureService.instance == null || !session.allows(foreground)) {
             return "無法繼續：擷取、無障礙服務或前景瀏覽器未就緒"
         }
+        nonBrowserTicks = 0
+        disconnectedTicks = 0
         paused = false; GestureService.authorizeAutomation(true); flow.suspend()
         record("使用者恢復 Ninja；辨識需重新累積兩個畫面")
         return "已恢復；重新確認畫面後才會操作"
     }
 
     fun stop(reason: String = "使用者停止 Ninja") {
-        running = false; paused = false; flow.suspend(); session.clear(); GestureService.authorizeAutomation(false)
+        running = false; paused = false; nonBrowserTicks = 0; disconnectedTicks = 0
+        flow.suspend(); session.clear(); GestureService.authorizeAutomation(false)
         record(reason)
     }
 
     fun observe(bitmap: Bitmap, nowMs: Long = android.os.SystemClock.elapsedRealtime()) {
         if (!running || paused) return
-        val foreground = GestureService.currentPackage
-        if (!CapturePreview.isActive || !session.allows(foreground) || GestureService.instance == null) {
-            stop("擷取／無障礙／前景瀏覽器中斷，Ninja 已安全停止")
+        if (!CapturePreview.isActive) {
+            stop("畫面擷取已停止（${CapturePreview.status}）")
             return
+        }
+        val service = GestureService.instance
+        if (service == null) {
+            disconnectedTicks++
+            flow.suspend()
+            lastDetection = "無障礙服務暫時未回應（$disconnectedTicks/3）"
+            if (disconnectedTicks >= 3) stop("無障礙服務已斷線，Ninja 已安全停止")
+            return
+        }
+        disconnectedTicks = 0
+        val foreground = service.resolveForegroundPackage() ?: GestureService.currentPackage
+        val browserOk = session.allows(foreground) || service.isBrowserWindowVisible(session.boundPackage)
+        if (!browserOk) {
+            nonBrowserTicks++
+            flow.suspend()
+            GestureService.authorizeAutomation(false)
+            lastDetection = "等待切回瀏覽器（目前：$foreground）"
+            if (nonBrowserTicks >= 4) stop("已離開綁定瀏覽器（目前：${foreground ?: "未知"}），Ninja 已安全停止")
+            return
+        }
+        if (nonBrowserTicks > 0) {
+            nonBrowserTicks = 0
+            GestureService.authorizeAutomation(true)
         }
         val detection = runCatching { detector.detect(bitmap) }.getOrElse {
             stop("Ninja 辨識錯誤，已安全停止：${it.message ?: it.javaClass.simpleName}"); return
         }
         lastScene = detection.scene
-        lastDetection = "${detection.scene} · ${detection.reason}"
         if (detection.scene == NinjaScene.UNKNOWN) {
             flow.observe(NinjaScene.UNKNOWN, null, nowMs)
-            stop("未知畫面，Ninja 已安全停止觸控")
+            lastDetection = "監看中：等待忍者活動畫面（${detection.reason}）"
             return
         }
+        lastDetection = "${detection.scene} · ${detection.reason}"
         val plan = flow.observe(detection.scene, detection.action, nowMs) ?: return
         val target = detection.action ?: return
         if (target.label !in setOf("wheel_start", "blue_claim") ||
@@ -81,8 +110,8 @@ class NinjaAutomationController(context: Context, private val record: (String) -
             stop("辨識目標不符合操作白名單，已安全停止")
             return
         }
-        val service = GestureService.instance ?: run { stop("AccessibilityService 中斷，已安全停止"); return }
-        service.performWhitelistedTap(target, session.boundPackage) { success ->
+        val activeService = GestureService.instance ?: run { stop("AccessibilityService 中斷，已安全停止"); return }
+        activeService.performWhitelistedTap(target, session.boundPackage) { success ->
             if (!running || paused) return@performWhitelistedTap
             if (success) {
                 flow.sent(plan, android.os.SystemClock.elapsedRealtime())

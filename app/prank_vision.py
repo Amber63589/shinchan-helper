@@ -8,6 +8,9 @@ import numpy as np
 
 def _bright_components(mask):
     """Summarize four-connected bright regions using horizontal runs."""
+    if mask.size == 0 or not mask.any():
+        return ()
+    active_rows = np.flatnonzero(mask.any(axis=1))
     parents, runs, previous = [], [], []
 
     def root(label):
@@ -16,8 +19,17 @@ def _bright_components(mask):
             label = parents[label]
         return label
 
-    for y, row in enumerate(mask):
-        edges = np.flatnonzero(np.diff(np.pad(row, (1, 1))))
+    w = mask.shape[1]
+    padded = np.zeros((len(active_rows), w + 2), dtype=bool)
+    padded[:, 1:-1] = mask[active_rows]
+    row_edges = padded[:, 1:] != padded[:, :-1]
+    last_y = -2
+    for row_idx, y in enumerate(active_rows):
+        y = int(y)
+        if y != last_y + 1:
+            previous = []
+        last_y = y
+        edges = np.flatnonzero(row_edges[row_idx])
         current, prior = [], 0
         for start, stop in zip(edges[::2], edges[1::2]):
             left, right = int(start), int(stop)-1
@@ -84,14 +96,18 @@ def _fragmented_rings(region, game_width, x0, y0, prank_footer=False, yellow_out
         for dx, dy in offsets:
             score += padded[margin+dy:margin+dy+sh, margin+dx:margin+dx+sw]
         ys, xs = np.where(score >= len(offsets) * (.85 if yellow_outline else .94))
+        if len(ys) == 0:
+            continue
         # Pale roofs produce many full-score centres. Rank by the contrast
         # outside the outline so those patches cannot exhaust the 128 checks.
-        outside_score = np.zeros(search.shape, np.uint8)
-        for dx,dy in set(zip(np.rint(np.cos(angles)*radius*.625).astype(int),
-                             np.rint(np.sin(angles)*radius*.625).astype(int))):
-            outside_score += padded[margin+dy:margin+dy+sh, margin+dx:margin+dx+sw]
+        outside_vals = np.zeros(len(ys), np.uint16)
+        my = margin + ys
+        mx = margin + xs
+        for dx, dy in set(zip(np.rint(np.cos(angles)*radius*.625).astype(int),
+                              np.rint(np.sin(angles)*radius*.625).astype(int))):
+            outside_vals += padded[my + dy, mx + dx]
         # Bound work on unsupported highlight-heavy scenes.
-        ranking = score[ys,xs].astype(float) - outside_score[ys,xs]*.5
+        ranking = score[ys, xs].astype(float) - outside_vals * .5
         for index in np.argsort(ranking)[::-1][:128]:
             cy, cx = int(ys[index])*2, int(xs[index])*2
             if any(np.hypot(cx+x0-c["x"], cy+y0-c["y"]) < radius for c in candidates):
@@ -170,8 +186,6 @@ def glow_ring_candidates(img, bounds):
         if inner_density > 0.20:
             continue
         spread = float(np.percentile(distances, 90)-np.percentile(distances, 10)) / radius
-        if spread > 0.25:
-            continue
         annulus = np.abs(distances-radius) <= radius*0.12
         angles = ((np.arctan2(dy[annulus], dx[annulus])+np.pi)*72/(2*np.pi)).astype(int) % 72
         coverage = float(np.unique(angles).size/72)
@@ -179,6 +193,9 @@ def glow_ring_candidates(img, bounds):
             continue
         yellow_fraction = float(yellow[y1:y2+1, x1:x2+1][yy[annulus], xx[annulus]].mean())
         if yellow_fraction < 0.16:
+            continue
+        max_spread = 0.30 if (coverage >= 0.95 and yellow_fraction >= 0.50 and inner_density <= 0.12) else 0.25
+        if spread > max_spread:
             continue
         candidates.append({
             "x": int(round(x0+cx)), "y": int(round(y0+cy)),

@@ -12,11 +12,158 @@ from browser_registry import SUPPORTED_BROWSERS
 
 FONT = "Microsoft JhengHei UI"
 COLORS = {
-    "ink": "#55263a", "muted": "#8b6675", "paper": "#fff5f4",
-    "white": "#fffdfb", "blue": "#8bc9e8", "blue_dark": "#d84f78",
-    "orange": "#f29a42", "yellow": "#efc452", "green": "#248c4a",
-    "red": "#cf315b", "line": "#f3c4d1", "soft": "#fff0f2",
+    "ink": "#2F353B", "muted": "#6C737B", "paper": "#FFF4DC",
+    "white": "#FFFDF8", "blue": "#AEE2FF", "blue_dark": "#2F353B",
+    "orange": "#E09132", "yellow": "#F9C74F", "green": "#2E9E5B",
+    "red": "#D9436B", "line": "#2F353B", "soft": "#FFF9EB",
+    "mint": "#A3E4B5", "mint_soft": "#E9FAEE", "gold": "#F9C74F",
+    "gold_soft": "#FFF5D6", "pink": "#F78FB3", "pink_soft": "#FFEAF2",
 }
+
+
+def _apply_window_icon(root, kit_dir: Path) -> None:
+    ico_path = kit_dir / "shinchan_helper.ico"
+    png_path = kit_dir / "app_icon_rounded_1024.png"
+    try:
+        if ico_path.exists():
+            root.iconbitmap(default=str(ico_path))
+    except tk.TclError:
+        pass
+    try:
+        if png_path.exists():
+            with Image.open(png_path) as source:
+                icon_img = source.convert("RGBA").resize((64, 64), Image.Resampling.LANCZOS)
+            photo = ImageTk.PhotoImage(icon_img, master=root)
+            root.iconphoto(True, photo)
+            root._window_icon_photo = photo
+    except (OSError, tk.TclError):
+        pass
+
+
+def _load_ui_icon(root, path: Path, size: int = 20):
+    try:
+        if not path.exists():
+            return None
+        with Image.open(path) as source:
+            img = source.convert("RGBA").resize((size, size), Image.Resampling.LANCZOS)
+        return ImageTk.PhotoImage(img, master=root)
+    except (OSError, tk.TclError):
+        return None
+
+
+def _make_tactile_button(parent, *, normal_bg: str, hover_bg: str, press_bg: str, **btn_kwargs):
+    """Neo-brutalist button with 3D press-down shadow shift and hover highlight."""
+    shadow = tk.Frame(parent, bg=COLORS["ink"], bd=0, highlightthickness=0)
+    btn = tk.Button(
+        shadow,
+        bg=normal_bg,
+        activebackground=press_bg,
+        relief="flat",
+        bd=0,
+        cursor="hand2",
+        highlightbackground=COLORS["ink"],
+        highlightthickness=2,
+        **btn_kwargs,
+    )
+    btn.pack(fill="both", expand=True, padx=(0, 3), pady=(0, 3))
+    btn._hovering = False
+
+    def _is_enabled() -> bool:
+        return str(btn.cget("state")) != "disabled"
+
+    def _on_enter(_event) -> None:
+        btn._hovering = True
+        if _is_enabled():
+            btn.configure(bg=hover_bg)
+
+    def _on_leave(_event) -> None:
+        btn._hovering = False
+        btn.pack_configure(padx=(0, 3), pady=(0, 3))
+        btn.configure(bg=normal_bg)
+
+    def _on_press(_event) -> None:
+        if _is_enabled():
+            btn.pack_configure(padx=(3, 0), pady=(3, 0))
+            btn.configure(bg=press_bg)
+
+    def _on_release(_event) -> None:
+        btn.pack_configure(padx=(0, 3), pady=(0, 3))
+        if _is_enabled():
+            btn.configure(bg=hover_bg if btn._hovering else normal_bg)
+        else:
+            btn.configure(bg=normal_bg)
+
+    btn.bind("<Enter>", _on_enter, add="+")
+    btn.bind("<Leave>", _on_leave, add="+")
+    btn.bind("<ButtonPress-1>", _on_press, add="+")
+    btn.bind("<ButtonRelease-1>", _on_release, add="+")
+    return shadow, btn
+
+
+def _show_feedback_toast(app, message: str, *, bg: str, border_flash: str) -> None:
+    root = getattr(app, "root", None)
+    if root is None or not root.winfo_exists():
+        return
+    toast = getattr(app, "feedback_toast", None)
+    if toast is not None and toast.winfo_exists():
+        prev_toast = getattr(app, "_toast_after_id", None)
+        if prev_toast:
+            try:
+                root.after_cancel(prev_toast)
+            except tk.TclError:
+                pass
+        toast.configure(text=f" {message} ", bg=bg, fg=COLORS["ink"], highlightbackground=COLORS["ink"], highlightthickness=1)
+
+        def _clear_toast() -> None:
+            if toast.winfo_exists():
+                toast.configure(text="", bg=COLORS["white"], highlightthickness=0)
+            app._toast_after_id = None
+
+        app._toast_after_id = root.after(1600, _clear_toast)
+
+    card = getattr(app, "status_card", None)
+    if card is not None and card.winfo_exists():
+        prev_flash = getattr(app, "_flash_after_id", None)
+        if prev_flash:
+            try:
+                root.after_cancel(prev_flash)
+            except tk.TclError:
+                pass
+        card.configure(highlightbackground=border_flash, highlightthickness=3)
+
+        def _restore_border() -> None:
+            if card.winfo_exists():
+                card.configure(highlightbackground=COLORS["line"], highlightthickness=2)
+            app._flash_after_id = None
+
+        app._flash_after_id = root.after(260, _restore_border)
+
+
+def _pulse_status_dot(app) -> None:
+    root = getattr(app, "root", None)
+    if root is None or not root.winfo_exists():
+        return
+    dot = getattr(app, "status_dot", None)
+    if dot is not None and dot.winfo_exists():
+        state = getattr(app, "current_state", "stopped")
+        if getattr(app, "run_active", False) and state in {"main_auto", "ninja_running", "starting"}:
+            bright = not getattr(app, "_dot_pulse_bright", False)
+            app._dot_pulse_bright = bright
+            dot.configure(fg="#63D48B" if bright else COLORS["green"])
+        else:
+            app._dot_pulse_bright = False
+    root.after(650, lambda: _pulse_status_dot(app))
+
+
+def _handle_start_click(app) -> None:
+    _show_feedback_toast(app, "已送出開始指令", bg=COLORS["mint_soft"], border_flash="#5BC47F")
+    app.start()
+
+
+def _handle_stop_click(app, *, via_hotkey: bool = False) -> None:
+    msg = "已按 ESC 停止" if via_hotkey else "已送出停止指令"
+    _show_feedback_toast(app, msg, bg=COLORS["pink_soft"], border_flash=COLORS["pink"])
+    app.stop()
 
 
 def _state_color(state):
@@ -54,73 +201,49 @@ def _draw_dessert_header(app, event):
 
     center_x = width / 2
     canvas.create_text(
-        center_x, height * 0.22,
+        center_x, height * 0.23,
         text="小新小幫手・v0.1.59",
-        fill="#ad7d88", font=(FONT, 9), tags="header-title",
+        fill="#475059", font=(FONT, 9, "bold"), tags="header-title",
     )
-    title_y = height * 0.49
-    canvas.create_polygon(
-        center_x - 96, title_y - 10,
-        center_x - 88, title_y - 12,
-        center_x - 81, title_y - 9,
-        center_x - 73, title_y - 9,
-        center_x - 66, title_y - 12,
-        center_x - 58, title_y - 10,
-        center_x - 55, title_y - 2,
-        center_x - 58, title_y + 6,
-        center_x - 65, title_y + 7,
-        center_x - 71, title_y + 2,
-        center_x - 83, title_y + 2,
-        center_x - 89, title_y + 7,
-        center_x - 96, title_y + 6,
-        smooth=True, splinesteps=16,
-        fill="#fff0f1", outline="#b55268", width=2,
-        tags="header-title",
-    )
-    canvas.create_line(center_x - 90, title_y - 4, center_x - 90, title_y + 3,
-                       fill="#b55268", width=2, tags="header-title")
-    canvas.create_line(center_x - 93, title_y - 0.5, center_x - 87, title_y - 0.5,
-                       fill="#b55268", width=2, tags="header-title")
-    canvas.create_oval(center_x - 69, title_y - 5, center_x - 66, title_y - 2,
-                       fill="#c56e7f", outline="", tags="header-title")
-    canvas.create_oval(center_x - 64, title_y + 1, center_x - 61, title_y + 4,
-                       fill="#c56e7f", outline="", tags="header-title")
+    title_y = height * 0.50
     canvas.create_text(
-        center_x - 49, title_y,
+        center_x, title_y,
         text="遊戲自動化",
-        fill="#984d58", font=(FONT, 18, "normal"), anchor="w", tags="header-title",
+        fill=COLORS["ink"], font=(FONT, 19, "bold"), anchor="center", tags="header-title",
     )
 
-    pill_width, pill_height = 182, 24
+    pill_width, pill_height = 176, 24
     pill_left, pill_right = center_x - pill_width / 2, center_x + pill_width / 2
-    pill_top, pill_bottom = height * 0.69 - pill_height / 2, height * 0.69 + pill_height / 2
+    pill_top, pill_bottom = height * 0.75 - pill_height / 2, height * 0.75 + pill_height / 2
     radius = pill_height / 2
     canvas.create_oval(pill_left, pill_top, pill_left + pill_height, pill_bottom,
-                       fill="#fff0f2", outline="#b85f70", width=1, tags="header-title")
+                       fill=COLORS["paper"], outline=COLORS["ink"], width=2, tags="header-title")
     canvas.create_oval(pill_right - pill_height, pill_top, pill_right, pill_bottom,
-                       fill="#fff0f2", outline="#b85f70", width=1, tags="header-title")
+                       fill=COLORS["paper"], outline=COLORS["ink"], width=2, tags="header-title")
     canvas.create_rectangle(pill_left + radius, pill_top, pill_right - radius, pill_bottom,
-                            fill="#fff0f2", outline="#fff0f2", tags="header-title")
+                            fill=COLORS["paper"], outline=COLORS["paper"], tags="header-title")
     canvas.create_line(pill_left + radius, pill_top, pill_right - radius, pill_top,
-                       fill="#b85f70", width=1, tags="header-title")
+                       fill=COLORS["ink"], width=2, tags="header-title")
     canvas.create_line(pill_left + radius, pill_bottom, pill_right - radius, pill_bottom,
-                       fill="#b85f70", width=1, tags="header-title")
+                       fill=COLORS["ink"], width=2, tags="header-title")
     canvas.create_text(
-        center_x, height * 0.69,
-        text="草莓奶油控制室",
-        fill="#a65362", font=(FONT, 9), tags="header-title",
+        center_x, height * 0.75,
+        text="薄荷餅乾控制室",
+        fill=COLORS["ink"], font=(FONT, 9, "bold"), tags="header-title",
     )
 
 
 def build_ui(app, title):
     root = app.root
-    root.title("小新小幫手 v0.1.59 — 草莓奶油控制室")
+    kit_dir = Path(__file__).parent / "assets" / "mint-cookie-kit"
+    root.title("小新小幫手 v0.1.59 — 薄荷餅乾控制室")
     root.geometry("1120x760")
     root.minsize(1000, 720)
     root.configure(bg=COLORS["paper"])
+    _apply_window_icon(root, kit_dir)
     root.protocol("WM_DELETE_WINDOW", app.close)
-    root.bind("<Escape>", lambda event: app.stop())
-    root.bind("<F8>", lambda event: _toggle_pause(app))
+    root.bind("<Escape>", lambda event: _handle_stop_click(app, via_hotkey=True))
+    root.bind("<F8>", lambda event: _toggle_pause(app, via_hotkey=True))
 
     style = ttk.Style(root)
     style.theme_use("clam")
@@ -128,7 +251,7 @@ def build_ui(app, title):
     style.configure("Card.TFrame", background=COLORS["white"])
     style.configure("Studio.TLabel", background=COLORS["paper"], foreground=COLORS["ink"], font=(FONT, 10))
     style.configure("Muted.TLabel", background=COLORS["white"], foreground=COLORS["muted"], font=(FONT, 9))
-    style.configure("Title.TLabel", background=COLORS["paper"], foreground="#a9234e", font=(FONT, 21, "bold"))
+    style.configure("Title.TLabel", background=COLORS["paper"], foreground=COLORS["ink"], font=(FONT, 21, "bold"))
     style.configure("Section.TLabel", background=COLORS["white"], foreground=COLORS["ink"], font=(FONT, 12, "bold"))
 
     app.state_text = tk.StringVar(value="已停止")
@@ -141,10 +264,13 @@ def build_ui(app, title):
     app.log_expanded = False
     app.started_at = None
     app._last_log_signature = None
+    app._ui_icons = {}
 
-    header = tk.Canvas(root, bg=COLORS["paper"], height=126, highlightthickness=0, bd=0)
+    header = tk.Canvas(root, bg=COLORS["paper"], height=122, highlightthickness=0, bd=0)
     header.pack(fill="x", padx=18, pady=(12, 8))
-    art_path = Path(__file__).parent / "assets" / "dessert-frame.png"
+    art_path = kit_dir / "mint_cookie_header_banner.png"
+    if not art_path.exists():
+        art_path = Path(__file__).parent / "assets" / "dessert-frame.png"
     try:
         with Image.open(art_path) as source:
             app.dessert_banner_source = source.convert("RGB")
@@ -168,7 +294,12 @@ def build_ui(app, title):
 
     status_card = tk.Frame(left, bg=COLORS["white"], highlightbackground=COLORS["line"], highlightthickness=2, padx=16, pady=12)
     status_card.pack(fill="x", pady=(5, 10))
-    tk.Label(status_card, text="目前狀態", bg=COLORS["white"], fg=COLORS["muted"], font=(FONT, 10, "bold")).pack(anchor="w")
+    app.status_card = status_card
+    status_head = tk.Frame(status_card, bg=COLORS["white"])
+    status_head.pack(fill="x")
+    tk.Label(status_head, text="目前狀態", bg=COLORS["white"], fg=COLORS["muted"], font=(FONT, 10, "bold")).pack(side="left")
+    app.feedback_toast = tk.Label(status_head, text="", bg=COLORS["white"], fg=COLORS["ink"], font=(FONT, 8, "bold"), padx=6, pady=1)
+    app.feedback_toast.pack(side="right")
     app.status_dot = tk.Label(status_card, text="●", bg=COLORS["white"], fg=COLORS["muted"], font=(FONT, 20))
     app.status_dot.pack(side="left", padx=(2, 10), pady=5)
     app.status_frame = tk.Label(status_card, textvariable=app.state_text, bg=COLORS["white"], fg=COLORS["ink"], font=(FONT, 20, "bold"), anchor="w")
@@ -188,49 +319,92 @@ def build_ui(app, title):
     controls.pack(fill="x", pady=(5, 4))
     controls.columnconfigure(0, weight=1, uniform="buttons")
     controls.columnconfigure(1, weight=1, uniform="buttons")
-    app.start_button = tk.Button(controls, text="▶  開始", command=app.start, bg="#45b52f", fg="white", activebackground="#379c27", activeforeground="white", relief="flat", bd=0, font=(FONT, 15, "bold"), padx=12, pady=15, cursor="hand2", highlightbackground="#2d8a22", highlightthickness=2)
-    app.start_button.grid(row=0, column=0, sticky="ew", padx=(0, 6))
-    app.stop_button = tk.Button(controls, text="■  停止", command=app.stop, bg="#db3c62", fg="white", activebackground="#c42f54", activeforeground="white", relief="flat", bd=0, font=(FONT, 15, "bold"), padx=12, pady=15, cursor="hand2", state="disabled", highlightbackground="#b72548", highlightthickness=2)
-    app.stop_button.grid(row=0, column=1, sticky="ew", padx=(6, 0))
-    app.pause_button = tk.Button(left, text="Ⅱ  暫停（F8）", command=lambda: _toggle_pause(app), bg="#fffdfb", fg=COLORS["blue_dark"], activebackground="#ffe6ed", relief="flat", bd=0, font=(FONT, 10, "bold"), padx=10, pady=9, cursor="hand2", state="disabled", highlightbackground=COLORS["line"], highlightthickness=1)
-    app.pause_button.pack(fill="x", pady=(5, 0))
-    tk.Label(left, text="ESC 全部停止", bg=COLORS["paper"], fg=COLORS["muted"], font=(FONT, 9)).pack(pady=5)
+    start_wrap, app.start_button = _make_tactile_button(
+        controls,
+        normal_bg=COLORS["gold"],
+        hover_bg="#FFD972",
+        press_bg="#E8B236",
+        text="▶  開始",
+        command=lambda: _handle_start_click(app),
+        fg=COLORS["ink"],
+        activeforeground=COLORS["ink"],
+        font=(FONT, 15, "bold"),
+        padx=12,
+        pady=14,
+    )
+    start_wrap.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+    stop_wrap, app.stop_button = _make_tactile_button(
+        controls,
+        normal_bg=COLORS["pink"],
+        hover_bg="#FFA8C7",
+        press_bg="#E2739A",
+        text="■  停止",
+        command=lambda: _handle_stop_click(app),
+        fg=COLORS["ink"],
+        activeforeground=COLORS["ink"],
+        font=(FONT, 15, "bold"),
+        padx=12,
+        pady=14,
+        state="disabled",
+    )
+    stop_wrap.grid(row=0, column=1, sticky="ew", padx=(6, 0))
+    pause_wrap, app.pause_button = _make_tactile_button(
+        left,
+        normal_bg=COLORS["white"],
+        hover_bg=COLORS["mint_soft"],
+        press_bg=COLORS["mint"],
+        text="Ⅱ  暫停（F8）",
+        command=lambda: _toggle_pause(app),
+        fg=COLORS["ink"],
+        activeforeground=COLORS["ink"],
+        font=(FONT, 10, "bold"),
+        padx=10,
+        pady=8,
+        state="disabled",
+    )
+    pause_wrap.pack(fill="x", pady=(6, 0))
+    tk.Label(left, text="ESC 全部停止　｜　本機安全防護", bg=COLORS["paper"], fg=COLORS["muted"], font=(FONT, 9, "bold")).pack(pady=5)
 
-    tk.Label(right, text="瀏覽器執行次數", bg=COLORS["white"], fg="#a9234e", font=(FONT, 16, "bold")).grid(row=0, column=0, sticky="w")
+    tk.Label(right, text="瀏覽器執行次數", bg=COLORS["white"], fg=COLORS["ink"], font=(FONT, 16, "bold")).grid(row=0, column=0, sticky="w")
     tk.Label(right, text="執行狀態與操作數來自即時控制器快照", bg=COLORS["white"], fg=COLORS["muted"], font=(FONT, 9)).grid(row=1, column=0, sticky="w", pady=(2, 10))
     app.browser_rows = {}
     app.browser_row_frames = {}
-    row_colors = {"Chrome":"#e8f4ff", "Brave":"#ffeddf", "Edge":"#e4f8f8", "Firefox":"#f7e9fb"}
+    row_colors = {"Chrome": COLORS["mint_soft"], "Brave": COLORS["gold_soft"], "Edge": "#E8F4FF", "Firefox": COLORS["pink_soft"]}
+    icon_dir = kit_dir / "icons"
     for index, (key, entry) in enumerate(SUPPORTED_BROWSERS.items(), start=2):
-        row = tk.Frame(right, bg=COLORS["soft"], padx=11, pady=10, highlightbackground=COLORS["line"], highlightthickness=1, cursor="hand2")
+        row = tk.Frame(right, bg=COLORS["soft"], padx=11, pady=10, highlightbackground=COLORS["ink"], highlightthickness=2, cursor="hand2")
         row.grid(row=index, column=0, sticky="ew", pady=5)
         name = entry["display_name"]
-        tk.Label(row, text=name, width=10, anchor="w", bg=COLORS["soft"], fg=COLORS["ink"], font=(FONT, 11, "bold")).pack(side="left")
+        icon_photo = _load_ui_icon(root, icon_dir / f"ic_browser_{name.lower()}.png", size=22)
+        if icon_photo is not None:
+            app._ui_icons[key] = icon_photo
+            tk.Label(row, image=icon_photo, bg=COLORS["soft"]).pack(side="left", padx=(0, 8))
+        tk.Label(row, text=name, width=9, anchor="w", bg=COLORS["soft"], fg=COLORS["ink"], font=(FONT, 11, "bold")).pack(side="left")
         value = tk.StringVar(value="尚未開始")
         count = tk.StringVar(value="0 次")
-        tk.Label(row, textvariable=value, bg=COLORS["soft"], fg=COLORS["muted"], font=(FONT, 9), anchor="w").pack(side="left", fill="x", expand=True, padx=7)
+        tk.Label(row, textvariable=value, bg=COLORS["soft"], fg=COLORS["muted"], font=(FONT, 9, "bold"), anchor="w").pack(side="left", fill="x", expand=True, padx=7)
         tk.Label(row, textvariable=count, bg=COLORS["soft"], fg=COLORS["ink"], font=(FONT, 12, "bold")).pack(side="right")
         for widget in row.winfo_children():
             widget.bind("<Button-1>", lambda event, browser=key: _show_browser_info(app, browser))
         app.browser_rows[key] = (value, count)
         app.browser_row_frames[key] = (row, row_colors.get(name, COLORS["soft"]), row.winfo_children())
 
-    tk.Frame(right, bg=COLORS["line"], height=2).grid(row=6, column=0, sticky="ew", pady=(14, 10))
+    tk.Frame(right, bg=COLORS["ink"], height=2).grid(row=6, column=0, sticky="ew", pady=(14, 10))
     tk.Label(right, text="即時效能", bg=COLORS["white"], fg=COLORS["ink"], font=(FONT, 11, "bold")).grid(row=7, column=0, sticky="w")
-    app.metrics_label = tk.Label(right, textvariable=app.metrics_text, bg="#fff2ee", fg="#a23b58", font=(FONT, 10, "bold"), justify="left", anchor="w", padx=10, pady=10, wraplength=460)
+    app.metrics_label = tk.Label(right, textvariable=app.metrics_text, bg=COLORS["gold_soft"], fg=COLORS["ink"], font=(FONT, 10, "bold"), justify="left", anchor="w", padx=10, pady=10, wraplength=460, highlightbackground=COLORS["ink"], highlightthickness=2)
     app.metrics_label.grid(row=8, column=0, sticky="ew", pady=(5, 0))
 
-    app.log_frame = tk.Frame(root, bg=COLORS["white"], highlightbackground=COLORS["line"], highlightthickness=1)
+    app.log_frame = tk.Frame(root, bg=COLORS["white"], highlightbackground=COLORS["ink"], highlightthickness=2)
     app.log_frame.pack(fill="x", padx=22, pady=(0, 12))
     app.log_frame.columnconfigure(0, weight=1)
     log_head = tk.Frame(app.log_frame, bg=COLORS["white"], padx=13, pady=7)
     log_head.grid(row=0, column=0, sticky="ew")
     tk.Label(log_head, text="執行紀錄", bg=COLORS["white"], fg=COLORS["ink"], font=(FONT, 10, "bold")).pack(side="left")
     tk.Label(log_head, text="本機實際紀錄", bg=COLORS["white"], fg=COLORS["muted"], font=(FONT, 8)).pack(side="left", padx=(9, 0))
-    tk.Button(log_head, text="開啟紀錄資料夾", command=app.open_log_folder, bg=COLORS["white"], fg=COLORS["blue_dark"], relief="flat", bd=0, font=(FONT, 9, "bold"), cursor="hand2").pack(side="right", padx=(4, 0))
-    app.log_toggle = tk.Button(log_head, text="展開紀錄　⌄", command=lambda: _toggle_logs(app), bg=COLORS["white"], fg=COLORS["blue_dark"], relief="flat", bd=0, font=(FONT, 9, "bold"), cursor="hand2")
+    tk.Button(log_head, text="開啟紀錄資料夾", command=app.open_log_folder, bg=COLORS["mint_soft"], fg=COLORS["ink"], activebackground=COLORS["mint"], relief="flat", bd=0, font=(FONT, 9, "bold"), padx=8, pady=2, cursor="hand2", highlightbackground=COLORS["ink"], highlightthickness=1).pack(side="right", padx=(6, 0))
+    app.log_toggle = tk.Button(log_head, text="展開紀錄　⌄", command=lambda: _toggle_logs(app), bg=COLORS["white"], fg=COLORS["ink"], relief="flat", bd=0, font=(FONT, 9, "bold"), cursor="hand2")
     app.log_toggle.pack(side="right")
-    app.log_text = tk.Text(app.log_frame, height=3, bg="#fffaf8", fg=COLORS["ink"], relief="flat", bd=0, font=(FONT, 9), wrap="word", padx=12, pady=6, state="disabled")
+    app.log_text = tk.Text(app.log_frame, height=3, bg="#FFFBF0", fg=COLORS["ink"], relief="flat", bd=0, font=(FONT, 9), wrap="word", padx=12, pady=6, state="disabled")
     app.log_text.grid(row=1, column=0, sticky="ew", padx=1, pady=(0, 1))
     app.log_frame.rowconfigure(1, weight=0)
     app.log_file = _controller_log_path()
@@ -239,6 +413,7 @@ def build_ui(app, title):
     _set_log_text(app, ["尚無執行紀錄；開始自動玩後會顯示控制器實際紀錄。"])
     _refresh_status(app, {})
     _set_log_text(app, _read_recent_events(app.log_file))
+    root.after(650, lambda: _pulse_status_dot(app))
 
 
 def _controller_log_path():
@@ -453,13 +628,14 @@ def _show_browser_info(app, browser):
     messagebox.showinfo("瀏覽器工作站", f"{name}\n狀態：{state}\n操作次數：{clicks}", parent=app.root)
 
 
-def _toggle_pause(app):
+def _toggle_pause(app, *, via_hotkey: bool = False):
     controller = app.controller
     if controller is None or not app.run_active:
         return
     if controller.pause_event.is_set():
         if hasattr(controller, "resume"):
             controller.resume()
+            _show_feedback_toast(app, "已恢復運作", bg=COLORS["mint_soft"], border_flash="#5BC47F")
         else:
             return
     else:
@@ -467,6 +643,8 @@ def _toggle_pause(app):
             controller.pause_all("已由控制室按 F8 暫停")
         else:
             controller.pause_event.set()
+        msg = "已按 F8 暫停" if via_hotkey else "已暫停控制"
+        _show_feedback_toast(app, msg, bg=COLORS["gold_soft"], border_flash=COLORS["gold"])
     _refresh_status(app, controller.snapshot())
 
 
@@ -494,15 +672,15 @@ def _refresh_status(app, snapshot):
         if row_data:
             row, normal_color, children = row_data
             if raw == "error":
-                row_color = "#ffe3e9"
+                row_color = COLORS["pink_soft"]
             elif raw == "paused":
-                row_color = "#fff4cf"
+                row_color = COLORS["gold_soft"]
             elif app.run_active and raw not in {"stopped", "wait", "waiting_chrome", "ready"}:
-                row_color = "#e4f5e8"
+                row_color = COLORS["mint_soft"]
             elif app.run_active:
-                row_color = "#fff5d9"
+                row_color = COLORS["gold_soft"]
             else:
-                row_color = "#f4eff0"
+                row_color = COLORS["soft"]
             row.configure(bg=row_color)
             for child in children:
                 child.configure(bg=row_color)

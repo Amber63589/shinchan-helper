@@ -22,22 +22,32 @@ class NinjaSceneDetector(context: Context, private val columns: GameColumnDetect
     private val running = loadReferences(context, "ninja-ninja-running.bin")
 
     fun detect(bitmap: Bitmap): NinjaDetection {
-        val bounds = columns.findCandidate(bitmap)
+        val width = bitmap.width
+        val height = bitmap.height
+        if (height < 100 || width < 360) {
+            return NinjaDetection(NinjaScene.UNKNOWN, 0.0, reason = "畫面尺寸不足，無法分析")
+        }
+        val pixels = IntArray(width * height)
+        bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
+        val bounds = columns.findCandidate(pixels, width, height)
         if (!bounds.found) return NinjaDetection(NinjaScene.UNKNOWN, 0.0, reason = bounds.reason)
-        val pixels = IntArray(bitmap.width * bitmap.height)
-        bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
-        match(pixels, bitmap.width, bitmap.height, bounds, "wheel_start", wheel)?.let { return it }
-        match(pixels, bitmap.width, bitmap.height, bounds, "ninja_running", running.take(1))?.let { return it }
-        rewardClaim(pixels, bitmap.width, bitmap.height, bounds)?.let { return it }
+        match(pixels, width, height, bounds, "wheel_start", wheel)?.let { return it }
+        match(pixels, width, height, bounds, "ninja_running", running.take(1))?.let { return it }
+        rewardClaim(pixels, width, height, bounds)?.let { return it }
         return NinjaDetection(NinjaScene.UNKNOWN, 0.0, reason = "畫面不符合 Ninja 白名單，安全停止")
     }
 
     fun detectRewardClaim(bitmap: Bitmap): NinjaDetection {
-        val bounds = columns.findCandidate(bitmap)
+        val width = bitmap.width
+        val height = bitmap.height
+        if (height < 100 || width < 360) {
+            return NinjaDetection(NinjaScene.UNKNOWN, 0.0, reason = "畫面尺寸不足，無法分析")
+        }
+        val pixels = IntArray(width * height)
+        bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
+        val bounds = columns.findCandidate(pixels, width, height)
         if (!bounds.found) return NinjaDetection(NinjaScene.UNKNOWN, 0.0, reason = bounds.reason)
-        val pixels = IntArray(bitmap.width * bitmap.height)
-        bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
-        return rewardClaim(pixels, bitmap.width, bitmap.height, bounds)
+        return rewardClaim(pixels, width, height, bounds)
             ?: NinjaDetection(NinjaScene.UNKNOWN, 0.0, reason = "沒有找到符合原版藍色領取字形及獎勵版面的目標")
     }
 
@@ -59,24 +69,29 @@ class NinjaSceneDetector(context: Context, private val columns: GameColumnDetect
             (0..70).flatMap { d -> if (d == 0) listOf(0.0) else listOf(-d / 2000.0, d / 2000.0) }
         } else listOf(0.0, -.005, .005, -.01, .01, -.02, .02, -.035, .035)
         for (shift in shifts) {
-            val crops = original.rects.map { rect ->
+            if (original.rects.size != references.size) continue
+            var matched = true
+            for (i in original.rects.indices) {
+                val rect = original.rects[i]
                 val x1 = bounds.left + (rect.left * bounds.width).roundToInt()
                 val x2 = bounds.left + (rect.right * bounds.width).roundToInt()
                 val top = 1 + (rect.top - 1) * ratio + shift
                 val bottom = 1 + (rect.bottom - 1) * ratio + shift
-                cropNormalized(pixels, width, height, x1, top, x2, bottom)
+                val crop = cropNormalized(pixels, width, height, x1, top, x2, bottom)
+                if (crop == null || meanDistance(crop, references[i]) > 16.0) {
+                    matched = false
+                    break
+                }
             }
-            if (crops.size != references.size || crops.any { it == null }) continue
-            val scores = crops.indices.map { meanDistance(crops[it]!!, references[it]) }
-            if (scores.all { it <= 16.0 }) {
+            if (matched) {
                 if (screen == "ninja_running") {
                     return NinjaDetection(NinjaScene.RUNNING, 0.98, reason = "原版忍者進行中畫面參考圖符合（僅作狀態辨識）")
                 }
                 val button = original.rects.last()
                 val left = bounds.left + (button.left * bounds.width).roundToInt()
                 val right = bounds.left + (button.right * bounds.width).roundToInt()
-                val top = (1 + (button.top - 1) * ratio + shift).roundToInt()
-                val bottom = (1 + (button.bottom - 1) * ratio + shift).roundToInt()
+                val top = ((1 + (button.top - 1) * ratio + shift) * height).roundToInt().coerceIn(0, height)
+                val bottom = ((1 + (button.bottom - 1) * ratio + shift) * height).roundToInt().coerceIn(0, height)
                 return NinjaDetection(
                     NinjaScene.WHEEL_START, 0.98,
                     NinjaAction("wheel_start", (left + right) / 2, (top + bottom) / 2, intArrayOf(left, top, right, bottom)),
@@ -109,11 +124,21 @@ class NinjaSceneDetector(context: Context, private val columns: GameColumnDetect
                 val p = queue[head++]
                 val x = p % rw; val y = p / rw
                 count++; minX = minOf(minX, x); minY = minOf(minY, y); maxX = maxOf(maxX, x); maxY = maxOf(maxY, y)
-                for (q in intArrayOf(if (x > 0) p - 1 else -1, if (x + 1 < rw) p + 1 else -1,
-                    if (y > 0) p - rw else -1, if (y + 1 < rh) p + rw else -1)) {
-                    if (q >= 0 && !visited[q] && isBlue(pixels[(y0 + q / rw) * width + x0 + q % rw])) {
-                        visited[q] = true; queue[tail++] = q
-                    }
+                if (x > 0) {
+                    val q = p - 1
+                    if (!visited[q] && isBlue(pixels[(y0 + q / rw) * width + x0 + q % rw])) { visited[q] = true; queue[tail++] = q }
+                }
+                if (x + 1 < rw) {
+                    val q = p + 1
+                    if (!visited[q] && isBlue(pixels[(y0 + q / rw) * width + x0 + q % rw])) { visited[q] = true; queue[tail++] = q }
+                }
+                if (y > 0) {
+                    val q = p - rw
+                    if (!visited[q] && isBlue(pixels[(y0 + q / rw) * width + x0 + q % rw])) { visited[q] = true; queue[tail++] = q }
+                }
+                if (y + 1 < rh) {
+                    val q = p + rw
+                    if (!visited[q] && isBlue(pixels[(y0 + q / rw) * width + x0 + q % rw])) { visited[q] = true; queue[tail++] = q }
                 }
             }
             val bw = maxX - minX + 1; val bh = maxY - minY + 1

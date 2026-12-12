@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import math
 import os
 from pathlib import Path
@@ -47,6 +48,9 @@ STATE_LABELS = {
     "facebook_overlay": "等待關閉綁定提示", "profile_popup": "人物資訊視窗",
     "activity_next_page": "活動視窗下一頁",
     "target_switch_popup": "目標清單視窗",
+    "firework_continue": "煙火挑戰：按繼續",
+    "firework_close": "煙火挑戰：關閉視窗",
+    "fruit_box": "水果三選一：隨機選箱",
 }
 
 
@@ -67,7 +71,9 @@ def _make_logger() -> tuple[logging.Logger, Path | None]:
         try:
             log_dir.mkdir(parents=True, exist_ok=True)
             if not logger.handlers:
-                handler = logging.FileHandler(log_dir / "ui.log", encoding="utf-8")
+                handler = RotatingFileHandler(
+                    log_dir / "ui.log", maxBytes=2_000_000, backupCount=3, encoding="utf-8"
+                )
                 handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
                 logger.addHandler(handler)
             return logger, log_dir
@@ -93,7 +99,7 @@ class HelperApp:
     def __init__(self, root: tk.Tk, *, enable_logging: bool = True, mode: str = 'general') -> None:
         if mode not in {'general', 'ninja'}:
             raise ValueError('Unknown operation mode')
-        self.app_title = '小新小幫手 v0.1.59 — 草莓奶油控制室'
+        self.app_title = '小新小幫手 v0.1.59 — 薄荷餅乾控制室'
         self.root = root
         self.controller: Any = None
         self.worker: threading.Thread | None = None
@@ -152,8 +158,17 @@ class HelperApp:
             if self.controller is not None and self.controller.pause_event.is_set():
                 self.controller.resume_requested.set()
             return
-        if self.closing or self.run_active or (self.worker is not None and self.worker.is_alive()):
+        if self.closing:
             return
+        if not self.run_active and self.worker is not None and self.worker.is_alive():
+            self.worker.join(timeout=1.5)
+        if self.run_active or (self.worker is not None and self.worker.is_alive()):
+            if self.worker is not None and not self.worker.is_alive():
+                self.run_active = False
+                self.worker = None
+            else:
+                self.detail_text.set("上一個控制器仍在結束中，請稍候 1 秒再按開始。")
+                return
         self.controller = None
         self.last_error = None
         self.snapshot_error_reported = False
@@ -246,43 +261,50 @@ class HelperApp:
             return {}
 
     def _poll(self) -> None:
-        while True:
-            try:
-                kind, payload = self.messages.get_nowait()
-            except queue.Empty:
-                break
-            if kind == "ready":
-                self.controller = payload
-                if self.stop_requested.is_set():
-                    self.controller.stop_event.set()
-            elif kind == "error":
-                self.last_error = payload
-
-        final_snapshot = self._render_snapshot()
-        if self.run_active and self.worker is not None and not self.worker.is_alive():
-            self.run_active = False
-            if not self.last_error:
-                if final_snapshot.get("state") == "blind_box_complete":
-                    self.state_text.set(STATE_LABELS["blind_box_complete"])
-                    self.detail_text.set(str(final_snapshot.get("detail") or "已停止開盲盒。"))
-                else:
-                    self.state_text.set("已停止")
+        try:
+            while True:
+                try:
+                    kind, payload = self.messages.get_nowait()
+                except queue.Empty:
+                    break
+                if kind == "ready":
+                    self.controller = payload
                     if self.stop_requested.is_set():
-                        self.detail_text.set("")
-                    elif self.controller is None:
-                        self.detail_text.set("控制器已結束。")
-            self.logger.info("Controller thread ended")
-        if self.last_error and not self.closing:
-            self.state_text.set("執行發生錯誤")
-            self.detail_text.set(self.last_error)
-        if self.closing:
-            if self.worker is None or not self.worker.is_alive():
-                self.root.destroy()
-                return
-        from red_theme import render_dashboard
-        render_dashboard(self, final_snapshot)
-        self._set_controls()
-        self.root.after(POLL_MS, self._poll)
+                        self.controller.stop_event.set()
+                elif kind == "error":
+                    self.last_error = payload
+
+            final_snapshot = self._render_snapshot()
+            if self.run_active and self.worker is not None and not self.worker.is_alive():
+                self.run_active = False
+                self.worker = None
+                if not self.last_error:
+                    if final_snapshot.get("state") == "blind_box_complete":
+                        self.state_text.set(STATE_LABELS["blind_box_complete"])
+                        self.detail_text.set(str(final_snapshot.get("detail") or "已停止開盲盒。"))
+                    else:
+                        self.state_text.set("已停止")
+                        if self.stop_requested.is_set():
+                            self.detail_text.set("已停止；按開始即可重新啟動。")
+                        elif self.controller is None:
+                            self.detail_text.set("控制器已結束；按開始即可重新啟動。")
+                self.stop_requested.clear()
+                self.logger.info("Controller thread ended")
+            if self.last_error and not self.closing:
+                self.state_text.set("執行發生錯誤")
+                self.detail_text.set(self.last_error)
+            if self.closing:
+                if self.worker is None or not self.worker.is_alive():
+                    self.root.destroy()
+                    return
+            from red_theme import render_dashboard
+            render_dashboard(self, final_snapshot)
+            self._set_controls()
+        except Exception:
+            self.logger.exception("UI poll loop error")
+        finally:
+            if not self.closing and self.root.winfo_exists():
+                self.root.after(POLL_MS, self._poll)
 
 
 def _write_report(path: str, report: dict[str, Any]) -> None:
